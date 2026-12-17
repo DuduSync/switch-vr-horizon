@@ -51,6 +51,32 @@ Endpoints: `GET /` (dashboard), `GET /qr.png`, `GET /cam?t=<token>` (app de câm
 4. O navegador avisa que o certificado não é confiável: toque em **Avançado → Continuar** (é o certificado local do PC).
 5. Toque em **Ligar envio** e permita o acesso à câmera. O app abre a câmera traseira (ideal 1920x1080), mostra o preview, envia JPEGs a ~18 fps (qualidade 0.75, canvas 1920x1080) e reconecta sozinho se a conexão cair. Se o buffer do WebSocket passar de 1 MB, o frame é pulado para não acumular latência.
 
+## App Android nativo (APK)
+
+APK pronto (debug): `dist/SwitchVRCamera.apk` (gerado a partir de `phone-camera/android/`).
+O app nativo substitui o fluxo do navegador: mesma URL de pareamento (`https://ip:porta/cam?t=token`),
+mas envia JPEGs direto pelo WebSocket `wss://ip:porta/ws?t=token` (protocolo idêntico ao do `cam.html`).
+Código-fonte e instruções de build em `phone-camera/android/README.md`.
+
+Instalar no celular (depuração USB ativa):
+
+```bash
+adb install -r dist/SwitchVRCamera.apk
+```
+
+Fluxo de pareamento:
+
+1. Rode `server.py` no PC e deixe celular e PC na mesma rede Wi-Fi.
+2. Abra o app **SwitchVR Camera**, toque em **Escanear QR do PC** e aponte para o QR exibido no terminal, no dashboard ou em `pair.png`. (Alternativa: **Colar URL manualmente** com a URL do pareamento.)
+3. Conceda a permissão de câmera quando pedido. A tela principal mostra o host pareado (salvo em SharedPreferences), o preview da câmera traseira e o cartão de status.
+4. Toque em **Ligar envio**. O app converte os frames em JPEG (~1920x1080, qualidade 75) e envia via WebSocket; FPS, frames enviados e resolução aparecem na tela. Reconecta sozinho se a conexão cair.
+
+Notas e limitações:
+
+- O app aceita certificado self-signed e `ws://`/`wss://` (servidor é local na LAN); `usesCleartextTraffic` está ligado.
+- Mantém a tela ligada (`FLAG_KEEP_SCREEN_ON`); para enviar, o app precisa ficar em primeiro plano.
+- Ainda **não foi testado em celular físico** (nenhum device `adb` conectado no momento do build). Só foram validados compilação, testes unitários do parser de URL e o `aapt2 dump badging` do APK.
+
 ## Consumir no tracker_pipeline
 
 O servidor escreve no mesmo formato do `camera_ingest.py`:
