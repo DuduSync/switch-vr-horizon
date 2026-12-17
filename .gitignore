@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+*.egg-info/
+
+# Rust
+pc-daemon/target/
+
+# Modelos MediaPipe (baixar com scripts/get_models.py)
+vision-engine/models/*.task
+
+# Builds Switch
+switch-app/**/*.nro
+switch-app/**/*.nsp
+switch-app/**/*.nacp
+switch-app/**/*.elf
+switch-app/**/*.map
+switch-app/**/*.lst
+switch-app/**/build/
+switch-app/**/obj/
+
+# Logs / temporarios / IDE
+*.log
+*.tmp
+.DS_Store
+.idea/
+.vscode/
+*.swp
