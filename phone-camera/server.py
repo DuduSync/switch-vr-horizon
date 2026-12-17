@@ -26,6 +26,8 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+
+cv2.setNumThreads(1)
 import qrcode
 from aiohttp import WSMsgType, web
 

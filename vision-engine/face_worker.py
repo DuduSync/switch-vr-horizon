@@ -94,7 +94,6 @@ def _not_detected(fid: int, ts_us: int, roi=None, infer_ms: float = 0.0) -> dict
         "detected": False,
         "confidence": 0.0,
         "mouth_open": 0.0,
-        "tongue_out": 0.0,
         "lips_outer": [],
         "lips_inner": [],
         "center": None,
@@ -104,27 +103,46 @@ def _not_detected(fid: int, ts_us: int, roi=None, infer_ms: float = 0.0) -> dict
 
 
 def _run_face_worker(shared_name: str, pose_slot_name: str, model_path: str,
-                     out_queue, stats=None, cpu_num_threads: int | None = None):
+                     out_queue, stats=None, cpu_num_threads: int | None = None,
+                     delegate: str = "cpu", max_fps: float = 15.0):
     import mediapipe as mp
     from mediapipe.tasks import python as mp_python
     from mediapipe.tasks.python import vision
 
     shared = SharedFrame(name=shared_name, create=False)
     slot = PoseSlot(name=pose_slot_name, create=False)
-    base_opts = mp_python.BaseOptions(model_asset_path=model_path)
-    if cpu_num_threads:
-        base_opts = mp_python.BaseOptions(model_asset_path=model_path, cpu_num_threads=int(cpu_num_threads))
-    options = vision.FaceLandmarkerOptions(
-        base_options=base_opts,
-        running_mode=vision.RunningMode.IMAGE,
-        num_faces=1,
-        output_face_blendshapes=True,
-        min_face_detection_confidence=0.30,
-        min_face_presence_confidence=0.30,
-    )
+
+    def _make_options(use_gpu: bool):
+        if use_gpu:
+            base_opts = mp_python.BaseOptions(
+                model_asset_path=model_path,
+                delegate=mp_python.BaseOptions.Delegate.GPU,
+            )
+        elif cpu_num_threads:
+            base_opts = mp_python.BaseOptions(model_asset_path=model_path, cpu_num_threads=int(cpu_num_threads))
+        else:
+            base_opts = mp_python.BaseOptions(model_asset_path=model_path)
+        return vision.FaceLandmarkerOptions(
+            base_options=base_opts,
+            running_mode=vision.RunningMode.IMAGE,
+            num_faces=1,
+            output_face_blendshapes=True,
+            min_face_detection_confidence=0.30,
+            min_face_presence_confidence=0.30,
+        )
+
     last_fid = 0
+    last_proc_t = 0.0
+    landmarker = None
     try:
-        with vision.FaceLandmarker.create_from_options(options) as landmarker:
+        if delegate == "gpu":
+            try:
+                landmarker = vision.FaceLandmarker.create_from_options(_make_options(True))
+            except Exception as e:
+                print(f"[face_worker] GPU delegate indisponivel ({e}); fallback CPU", flush=True)
+        if landmarker is None:
+            landmarker = vision.FaceLandmarker.create_from_options(_make_options(False))
+        with landmarker:
             while True:
                 pose = slot.read()
                 if not pose or not pose.get("pose_norm"):
@@ -135,6 +153,12 @@ def _run_face_worker(shared_name: str, pose_slot_name: str, model_path: str,
                     time.sleep(0.002)
                     continue
                 last_fid = fid
+                if max_fps and max_fps > 0:
+                    now_t = time.monotonic()
+                    if now_t - last_proc_t < (1.0 / max_fps) - 0.002:
+                        time.sleep(0.002)
+                        continue
+                    last_proc_t = now_t
                 ts_us = int(pose.get("ts_us") or time.time_ns() // 1000)
                 w = int(pose.get("width") or 0)
                 h = int(pose.get("height") or 0)
@@ -188,57 +212,14 @@ def _run_face_worker(shared_name: str, pose_slot_name: str, model_path: str,
                 outer = [to_frame(i) for i in LIPS_OUTER if i < len(lm)]
                 inner = [to_frame(i) for i in LIPS_INNER if i < len(lm)]
                 geo = lips_geometry(lm)
-                # Abertura geometrica bruta (altura interna / largura da boca)
-                try:
-                    up, lo, lc, rc = lm[13], lm[14], lm[61], lm[291]
-                    hw = math.hypot(lo.y - up.y, lo.x - up.x) / max(
-                        1e-6, math.hypot(rc.x - lc.x, rc.y - lc.y))
-                except Exception:
-                    hw = 0.0
-                # Lingua: FaceLandmarker nao tem blendshape tongueOut -> heuristica de cor
-                # dentro do poligono interno dos labios (rosa/vermelho com boca aberta).
-                pink_ratio = 0.0
-                dark_ratio = 0.0
-                white_ratio = 0.0
-                if len(lm) >= 478 and len(LIPS_INNER) >= 3:
-                    try:
-                        pts = np.array(
-                            [[int(lm[i].x * 256), int(lm[i].y * 256)] for i in LIPS_INNER],
-                            dtype=np.int32,
-                        )
-                        mask = np.zeros((256, 256), np.uint8)
-                        cv2.fillPoly(mask, [pts.reshape(-1, 1, 2)], 255)
-                        m = mask > 0
-                        if int(m.sum()) > 0:
-                            pix = crop256[m]
-                            hsv = cv2.cvtColor(crop256, cv2.COLOR_BGR2HSV)[m]
-                            b = pix[:, 0].astype(np.int32)
-                            g = pix[:, 1].astype(np.int32)
-                            r = pix[:, 2].astype(np.int32)
-                            s = hsv[:, 1].astype(np.int32)
-                            v = hsv[:, 2].astype(np.int32)
-                            pink_ratio = float(((r > 70) & (r > g + 18) & (r > b + 5) & (s > 45)).mean())
-                            dark_ratio = float((v < 60).mean())
-                            white_ratio = float(((s < 50) & (v > 140)).mean())
-                    except Exception:
-                        pass
-                tongue_geo = 0.0
-                if hw >= 0.10:
-                    open_factor = min(max((hw - 0.08) / 0.18, 0.0), 1.0)
-                    color_factor = min(max((pink_ratio - 0.18) / 0.35, 0.0), 1.0)
-                    tongue_geo = open_factor * color_factor
                 jaw = 0.0
-                tongue_blend = 0.0
                 conf = 0.0
                 if result.face_blendshapes and result.face_blendshapes[0]:
                     for cat in result.face_blendshapes[0]:
                         if cat.category_name == "jawOpen":
                             jaw = float(cat.score)
-                        elif cat.category_name == "tongueOut":
-                            tongue_blend = float(cat.score)
                         elif cat.category_name in ("mouthClose",):
                             conf = max(conf, float(cat.score))
-                tongue = max(tongue_blend, tongue_geo)
                 mouth_open = max(jaw, geo)
                 center = to_frame(13) if len(lm) > 13 else None
                 msg = {
@@ -247,11 +228,8 @@ def _run_face_worker(shared_name: str, pose_slot_name: str, model_path: str,
                     "detected": True,
                     "confidence": round(conf, 3),
                     "mouth_open": round(min(max(mouth_open, 0.0), 1.0), 3),
-                    "tongue_out": round(min(max(tongue, 0.0), 1.0), 3),
                     "jaw_open": round(jaw, 3),
                     "mouth_geo": round(geo, 3),
-                    "pink_ratio": round(pink_ratio, 3),
-                    "lip_hw": round(hw, 3),
                     "lips_outer": outer,
                     "lips_inner": inner,
                     "center": center,
@@ -266,11 +244,14 @@ def _run_face_worker(shared_name: str, pose_slot_name: str, model_path: str,
 
 
 def face_worker_process(shared_name: str, pose_slot_name: str, model_path: str,
-                        out_queue, stats=None, cpu_num_threads: int | None = None):
+                        out_queue, stats=None, cpu_num_threads: int | None = None,
+                        delegate: str = "cpu", max_fps: float = 15.0):
     from camera_ingest import set_pdeathsig
     set_pdeathsig()
+    cv2.setNumThreads(1)
     _run_face_worker(shared_name, pose_slot_name, model_path, out_queue,
-                     stats=stats, cpu_num_threads=cpu_num_threads)
+                     stats=stats, cpu_num_threads=cpu_num_threads, delegate=delegate,
+                     max_fps=max_fps)
 
 
 def main() -> int:

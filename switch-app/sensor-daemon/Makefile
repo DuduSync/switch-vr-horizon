@@ -26,10 +26,15 @@ APP_TITLE	:=	SwitchVR Sensor Daemon
 APP_AUTHOR	:=	DuduSync
 APP_VERSION	:=	1.0.0
 
+# O loader de forwarders (sphaira/Tico) exige bytes_read >= 0x80 + header->size,
+# entao o NRO precisa do asset section (icon/nacp) anexado pelo elf2nro.
+export APP_ICON	:=	$(DEVKITPRO)/libnx/default_icon.jpg
+export NROFLAGS	+=	--icon=$(APP_ICON) --nacp=$(TOPDIR)/$(TARGET).nacp
+
 #---------------------------------------------------------------------------------
 # options for code generation
 #---------------------------------------------------------------------------------
-ARCH	:=	-march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=tpidr_el0
+ARCH	:=	-march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE
 
 CFLAGS	:=	-g -Wall -O2 -ffunction-sections \
 			$(ARCH)

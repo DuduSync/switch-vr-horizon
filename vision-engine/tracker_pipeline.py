@@ -22,11 +22,13 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+cv2.setNumThreads(1)
+
 from calibration import Calibration
 from camera_ingest import HEADER_FMT, LatestFrameCapture, PoseSlot, SharedFrame
 from face_worker import LIPS_INNER, LIPS_OUTER, face_worker_process
 from filters import OneEuroFilter, OneEuroVec3
-from hand_roi_worker import hand_worker_process
+from hand_roi_worker import hand_worker_both_process, hand_worker_process
 from pose_worker import BODY_JOINTS, pose_worker_process
 
 SEND_MIN_INTERVAL = 1.0 / 60.0
@@ -83,9 +85,6 @@ def draw_debug_frame(frame_bgr, payload: dict, extra: str = ""):
             cv2.rectangle(vis, (cx - 30, cy + 18), (cx - 30 + int(60 * m), cy + 30), (0, 220, 255), -1)
             cv2.putText(vis, f"boca {m:.2f}", (cx - 34, cy + 52),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 220, 255), 1, cv2.LINE_AA)
-            t = float(face.get("tongue_out", 0.0))
-            cv2.putText(vis, f"lingua {t:.2f}", (cx - 34, cy + 70),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 80, 180), 1, cv2.LINE_AA)
 
     # Maos: esqueleto 21 pontos + ROI + barras de curl
     for side, label, color in (("left_hand", "E", (255, 120, 255)), ("right_hand", "D", (0, 220, 255))):
@@ -160,6 +159,16 @@ def main() -> int:
                     help="threads XNNPACK do HandLandmarker por worker (0 = default)")
     ap.add_argument("--face-threads", type=int, default=2,
                     help="threads XNNPACK do FaceLandmarker (0 = default)")
+    ap.add_argument("--delegate", choices=["gpu", "cpu"], default="gpu",
+                    help="MediaPipe delegate p/ pose+maos: gpu (RTX/Vulkan via LiteRT) ou cpu")
+    ap.add_argument("--face-delegate", choices=["gpu", "cpu"], default="cpu",
+                    help="delegate do FaceLandmarker (cpu e' rapido e economiza VRAM/GPU)")
+    ap.add_argument("--pose-fps", type=float, default=30.0,
+                    help="taxa maxima de inferencia do Pose (0 = sem limite)")
+    ap.add_argument("--hand-fps", type=float, default=15.0,
+                    help="taxa maxima de inferencia de cada mao (0 = sem limite)")
+    ap.add_argument("--face-fps", type=float, default=15.0,
+                    help="taxa maxima de inferencia do rosto (0 = sem limite)")
     ap.add_argument("--seconds", type=float, default=0.0, help="tempo de execucao (0 = infinito)")
     ap.add_argument("--max-queue", type=int, default=4)
     args = ap.parse_args()
@@ -227,21 +236,24 @@ def main() -> int:
     procs = []
     pose_proc = ctx.Process(
         target=pose_worker_process,
-        args=(frame_name, args.model_pose, pose_q, stats_pose, calib.hip_height, args.pose_threads),
+        args=(frame_name, args.model_pose, pose_q, stats_pose, calib.hip_height, args.pose_threads,
+              args.delegate, args.pose_fps),
         daemon=True)
     procs.append(pose_proc)
     if not args.no_hands:
-        for side in ("left", "right"):
-            p = ctx.Process(
-                target=hand_worker_process,
-                args=(frame_name, slot_name, args.model_hand, side, hand_queues[side],
-                      stats_hands[side], args.hand_threads),
-                daemon=True)
-            procs.append(p)
+        # Um unico processo/contexto GPU para as duas maos (economiza ~800MB VRAM)
+        p = ctx.Process(
+            target=hand_worker_both_process,
+            args=(frame_name, slot_name, args.model_hand, hand_queues["left"],
+                  hand_queues["right"], stats_hands["left"], stats_hands["right"],
+                  args.hand_threads, args.delegate, args.hand_fps),
+            daemon=True)
+        procs.append(p)
     if not args.no_face:
         p = ctx.Process(
             target=face_worker_process,
-            args=(frame_name, slot_name, args.model_face, face_q, stats_face, args.face_threads),
+            args=(frame_name, slot_name, args.model_face, face_q, stats_face, args.face_threads,
+                  args.face_delegate, args.face_fps),
             daemon=True)
         procs.append(p)
     for p in procs:
@@ -266,9 +278,7 @@ def main() -> int:
     face_poly_filters = {"outer": [], "inner": []}
     face_center_filters = [OneEuroFilter(1.5, 0.04), OneEuroFilter(1.5, 0.04)]
     face_mouth_filter = OneEuroFilter(1.5, 0.05)
-    face_tongue_filter = OneEuroFilter(1.5, 0.05)
-    face_smooth = {"detected": False, "mouth_open": 0.0, "tongue_out": 0.0,
-                   "lips_outer": [], "lips_inner": [], "center": None}
+    face_smooth = {"detected": False, "mouth_open": 0.0, "lips_outer": [], "lips_inner": [], "center": None}
     last_wrist = {"left": [0.0, 0.0, 0.0], "right": [0.0, 0.0, 0.0]}
     last_hand = {"left": None, "right": None}
     last_good_hand = {"left": None, "right": None}
@@ -441,13 +451,12 @@ def main() -> int:
                         "detected": True,
                         "confidence": got_face.get("confidence", 0.0),
                         "mouth_open": face_mouth_filter.filter(float(got_face.get("mouth_open", 0.0)), th),
-                        "tongue_out": face_tongue_filter.filter(float(got_face.get("tongue_out", 0.0)), th),
                         "lips_outer": _filter_poly(outer, "outer"),
                         "lips_inner": _filter_poly(inner, "inner"),
                         "center": center_s,
                     }
                 else:
-                    face_smooth = {"detected": False, "mouth_open": 0.0, "tongue_out": 0.0, "lips_outer": [],
+                    face_smooth = {"detected": False, "mouth_open": 0.0, "lips_outer": [],
                                    "lips_inner": [], "center": None}
 
             if new_pose and latest_pose is not None:

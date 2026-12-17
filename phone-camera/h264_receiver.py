@@ -28,6 +28,8 @@ import time
 import cv2
 import numpy as np
 
+cv2.setNumThreads(1)
+
 MAGIC = 0x4157
 VERSION = 1
 HEADER_FMT = ">HBBHQI"

@@ -55,8 +55,7 @@ static inline bool sampling_newer(u64 cur, u64 prev) {
     return delta != 0 && delta < (1ULL << 63);
 }
 
-static inline u64 tick_to_us(u64 tick) {
-    u64 freq = armGetSystemTickFreq();
+static inline u64 tick_to_us(u64 tick, u64 freq) {
     return (tick / freq) * 1000000ULL + ((tick % freq) * 1000000ULL) / freq;
 }
 
@@ -133,57 +132,97 @@ static void load_config(char *ip_out, size_t ip_size, uint16_t *port_out) {
     fclose(f);
 }
 
-static bool start_sixaxis_handle(HidSixAxisSensorHandle *h, HidNpadIdType id, HidNpadStyleTag style) {
-    if (R_FAILED(hidGetSixAxisSensorHandles(h, 1, id, style)))
-        return false;
-    if (R_FAILED(hidStartSixAxisSensor(*h)))
-        return false;
-    return true;
+static void print_rc(const char *what, Result rc) {
+    printf("%-22s rc=0x%08X %s\n", what, (unsigned)rc, R_SUCCEEDED(rc) ? "OK" : "FAIL");
+    consoleUpdate(NULL);
 }
+
+static bool start_sixaxis_handle(HidSixAxisSensorHandle *h, HidNpadIdType id, HidNpadStyleTag style, Result *rc_out) {
+    Result rc = hidGetSixAxisSensorHandles(h, 1, id, style);
+    if (R_FAILED(rc)) {
+        *rc_out = rc;
+        return false;
+    }
+    rc = hidStartSixAxisSensor(*h);
+    *rc_out = rc;
+    return R_SUCCEEDED(rc);
+}
+
+// Arrays de estados ficam em BSS (evita ~6KB de stack no thread principal).
+static HidSevenSixAxisSensorState g_hmd_states[0x21];
+static HidSixAxisSensorState g_left_states[17];
+static HidSixAxisSensorState g_right_states[17];
 
 //--------------------- main ---------------------
 
 int main(int argc, char **argv) {
+    (void)argc;
+    (void)argv;
+
     consoleInit(NULL);
-    socketInitializeDefault();
+    printf("SwitchVR sensor-daemon\n");
+    printf("iniciando...\n");
+    consoleUpdate(NULL);
+
+    Result rc_sockinit = socketInitializeDefault();
+    print_rc("socketInitialize", rc_sockinit);
 
     char server_ip[64];
     uint16_t server_port;
     load_config(server_ip, sizeof(server_ip), &server_port);
 
-    int sock = socket(AF_INET, SOCK_DGRAM, 0);
+    int sock = -1;
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(server_port);
-    inet_pton(AF_INET, server_ip, &addr.sin_addr);
-
-    printf("SwitchVR sensor-daemon\n");
-    printf("UDP -> %s:%u (socket=%d)\n", server_ip, (unsigned)server_port, sock);
+    if (R_SUCCEEDED(rc_sockinit)) {
+        sock = socket(AF_INET, SOCK_DGRAM, 0);
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(server_port);
+        if (inet_pton(AF_INET, server_ip, &addr.sin_addr) != 1) {
+            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        }
+    }
+    printf("UDP -> %s:%u sock=%d\n", server_ip, (unsigned)server_port, sock);
     consoleUpdate(NULL);
 
+    // Npad + sete-six: cada etapa imprime o Result e nao derruba o daemon.
+    hidInitializeNpad();
+    printf("hidInitializeNpad     ok\n");
+
+    Result rc = hidSetSupportedNpadStyleSet(HidNpadStyleSet_NpadStandard);
+    print_rc("SetNpadStyleSet", rc);
+
+    HidNpadIdType supported_ids[2] = { HidNpadIdType_No1, HidNpadIdType_No2 };
+    rc = hidSetSupportedNpadIdType(supported_ids, 2);
+    print_rc("SetSupportedNpadId", rc);
+
     // IMU do tablet (SevenSix)
-    bool hmd_ok = R_SUCCEEDED(hidInitializeSevenSixAxisSensor());
-    if (hmd_ok && R_FAILED(hidStartSevenSixAxisSensor())) {
-        hidFinalizeSevenSixAxisSensor();
-        hmd_ok = false;
+    Result rc_ss_init = hidInitializeSevenSixAxisSensor();
+    print_rc("SevenSix init", rc_ss_init);
+    bool hmd_ok = R_SUCCEEDED(rc_ss_init);
+    if (hmd_ok) {
+        Result rc_ss_start = hidStartSevenSixAxisSensor();
+        print_rc("SevenSix start", rc_ss_start);
+        if (R_FAILED(rc_ss_start)) {
+            hidFinalizeSevenSixAxisSensor();
+            hmd_ok = false;
+        }
     }
-    printf("SevenSix (HMD): %s\n", hmd_ok ? "ok" : "indisponivel");
 
     // Joy-Cons destacados (No1/JoyLeft, No2/JoyRight)
-    hidInitializeNpad();
-    hidSetSupportedNpadStyleSet(HidNpadStyleSet_NpadStandard);
-    HidNpadIdType supported_ids[2] = { HidNpadIdType_No1, HidNpadIdType_No2 };
-    hidSetSupportedNpadIdType(supported_ids, 2);
-
     PadState left_pad, right_pad;
     padInitialize(&left_pad, HidNpadIdType_No1);
     padInitialize(&right_pad, HidNpadIdType_No2);
 
     HidSixAxisSensorHandle left_handle = {0}, right_handle = {0};
-    bool left_ok = start_sixaxis_handle(&left_handle, HidNpadIdType_No1, HidNpadStyleTag_NpadJoyLeft);
-    bool right_ok = start_sixaxis_handle(&right_handle, HidNpadIdType_No2, HidNpadStyleTag_NpadJoyRight);
-    printf("Joy-Con L/R sixaxis: %s / %s\n", left_ok ? "ok" : "off", right_ok ? "ok" : "off");
+    Result rc_l = 0, rc_r = 0;
+    bool left_ok = start_sixaxis_handle(&left_handle, HidNpadIdType_No1, HidNpadStyleTag_NpadJoyLeft, &rc_l);
+    print_rc("JoyL sixaxis", rc_l);
+    bool right_ok = start_sixaxis_handle(&right_handle, HidNpadIdType_No2, HidNpadStyleTag_NpadJoyRight, &rc_r);
+    print_rc("JoyR sixaxis", rc_r);
+
+    printf("HMD=%s L=%s R=%s\n", hmd_ok ? "on" : "off", left_ok ? "on" : "off", right_ok ? "on" : "off");
+    printf("daemon rodando (HOME para sair)\n");
     consoleUpdate(NULL);
 
     ImuData hmd_cur = imu_zero();
@@ -201,10 +240,6 @@ int main(int argc, char **argv) {
     u64 period_ticks = tick_freq / 200; // 200 Hz
     u64 next_tick = armGetSystemTick() + period_ticks;
 
-    HidSevenSixAxisSensorState hmd_states[0x21];
-    HidSixAxisSensorState l_states[17];
-    HidSixAxisSensorState r_states[17];
-
     while (appletMainLoop()) {
         padUpdate(&left_pad);
         padUpdate(&right_pad);
@@ -221,21 +256,28 @@ int main(int argc, char **argv) {
         u64 now_tick = armGetSystemTick();
         if ((!left_ok || !right_ok) && (now_tick - last_retry_tick) >= tick_freq) {
             last_retry_tick = now_tick;
-            if (!left_ok)
-                left_ok = start_sixaxis_handle(&left_handle, HidNpadIdType_No1, HidNpadStyleTag_NpadJoyLeft);
-            if (!right_ok)
-                right_ok = start_sixaxis_handle(&right_handle, HidNpadIdType_No2, HidNpadStyleTag_NpadJoyRight);
+            if (!left_ok) {
+                Result retry_rc = 0;
+                left_ok = start_sixaxis_handle(&left_handle, HidNpadIdType_No1, HidNpadStyleTag_NpadJoyLeft, &retry_rc);
+                if (left_ok) print_rc("JoyL sixaxis retry", retry_rc);
+            }
+            if (!right_ok) {
+                Result retry_rc = 0;
+                right_ok = start_sixaxis_handle(&right_handle, HidNpadIdType_No2, HidNpadStyleTag_NpadJoyRight, &retry_rc);
+                if (right_ok) print_rc("JoyR sixaxis retry", retry_rc);
+            }
         }
 
         // Drena os LIFOs em ordem cronologica (libnx devolve newest-first) e guarda
         // sempre o estado mais novo visto desde a ultima iteracao.
         if (hmd_ok) {
             size_t total = 0;
-            if (R_SUCCEEDED(hidGetSevenSixAxisSensorStates(hmd_states, 0x21, &total))) {
+            if (R_SUCCEEDED(hidGetSevenSixAxisSensorStates(g_hmd_states, 0x21, &total))) {
+                if (total > 0x21) total = 0x21;
                 for (ssize_t i = (ssize_t)total - 1; i >= 0; i--) {
-                    u64 sn = hmd_states[i].sampling_number;
+                    u64 sn = g_hmd_states[i].sampling_number;
                     if (!hmd_has || sampling_newer(sn, hmd_last)) {
-                        hmd_cur = seven_six_to_imu(&hmd_states[i]);
+                        hmd_cur = seven_six_to_imu(&g_hmd_states[i]);
                         hmd_last = sn;
                         hmd_has = true;
                     }
@@ -244,11 +286,12 @@ int main(int argc, char **argv) {
         }
 
         if (left_ok) {
-            size_t total = hidGetSixAxisSensorStates(left_handle, l_states, 17);
+            size_t total = hidGetSixAxisSensorStates(left_handle, g_left_states, 17);
+            if (total > 17) total = 17;
             for (ssize_t i = (ssize_t)total - 1; i >= 0; i--) {
-                u64 sn = l_states[i].sampling_number;
+                u64 sn = g_left_states[i].sampling_number;
                 if (!left_has || sampling_newer(sn, left_last)) {
-                    left_cur = npad_to_imu(&l_states[i]);
+                    left_cur = npad_to_imu(&g_left_states[i]);
                     left_last = sn;
                     left_has = true;
                 }
@@ -256,11 +299,12 @@ int main(int argc, char **argv) {
         }
 
         if (right_ok) {
-            size_t total = hidGetSixAxisSensorStates(right_handle, r_states, 17);
+            size_t total = hidGetSixAxisSensorStates(right_handle, g_right_states, 17);
+            if (total > 17) total = 17;
             for (ssize_t i = (ssize_t)total - 1; i >= 0; i--) {
-                u64 sn = r_states[i].sampling_number;
+                u64 sn = g_right_states[i].sampling_number;
                 if (!right_has || sampling_newer(sn, right_last)) {
-                    right_cur = npad_to_imu(&r_states[i]);
+                    right_cur = npad_to_imu(&g_right_states[i]);
                     right_last = sn;
                     right_has = true;
                 }
@@ -272,7 +316,7 @@ int main(int argc, char **argv) {
         memset(&pkt, 0, sizeof(pkt));
         pkt.magic = SWVR_MAGIC;
         pkt.seq = seq++;
-        pkt.timestamp_us = tick_to_us(armGetSystemTick());
+        pkt.timestamp_us = tick_to_us(armGetSystemTick(), tick_freq);
         pkt.hmd = hmd_cur;
         pkt.left_imu = left_cur;
         pkt.right_imu = right_cur;
@@ -294,6 +338,9 @@ int main(int argc, char **argv) {
             printf("pkts/s=%llu total=%llu hmd=%s L=%s R=%s\n",
                    (unsigned long long)pkts_sec, (unsigned long long)pkts_total,
                    hmd_ok ? "on" : "off", left_ok ? "on" : "off", right_ok ? "on" : "off");
+            printf("acc=%.2f,%.2f,%.2f gyro=%.2f,%.2f,%.2f\n",
+                   hmd_cur.acc[0], hmd_cur.acc[1], hmd_cur.acc[2],
+                   hmd_cur.gyro[0], hmd_cur.gyro[1], hmd_cur.gyro[2]);
             pkts_sec = 0;
             consoleUpdate(NULL);
         }
@@ -320,7 +367,8 @@ int main(int argc, char **argv) {
         hidFinalizeSevenSixAxisSensor();
     }
     hidExit();
-    socketExit();
+    if (R_SUCCEEDED(rc_sockinit))
+        socketExit();
     consoleExit(NULL);
     return 0;
 }

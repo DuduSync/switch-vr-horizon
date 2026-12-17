@@ -105,24 +105,43 @@ def _put_latest(out_queue, msg: dict, stats=None):
 
 
 def _run_pose_worker(shared_name: str, model_path: str, out_queue, stats=None,
-                     hip_height: float = DEFAULT_HIP_HEIGHT, cpu_num_threads: int | None = None):
+                     hip_height: float = DEFAULT_HIP_HEIGHT, cpu_num_threads: int | None = None,
+                     delegate: str = "gpu", max_fps: float = 30.0):
     import mediapipe as mp
     from mediapipe.tasks import python as mp_python
     from mediapipe.tasks.python import vision
 
     shared = SharedFrame(name=shared_name, create=False)
-    base_opts = mp_python.BaseOptions(model_asset_path=model_path)
-    if cpu_num_threads:
-        base_opts = mp_python.BaseOptions(model_asset_path=model_path, cpu_num_threads=int(cpu_num_threads))
-    options = vision.PoseLandmarkerOptions(
-        base_options=base_opts,
-        running_mode=vision.RunningMode.VIDEO,
-        num_poses=1,
-    )
+
+    def _make_options(use_gpu: bool):
+        if use_gpu:
+            base_opts = mp_python.BaseOptions(
+                model_asset_path=model_path,
+                delegate=mp_python.BaseOptions.Delegate.GPU,
+            )
+        elif cpu_num_threads:
+            base_opts = mp_python.BaseOptions(model_asset_path=model_path, cpu_num_threads=int(cpu_num_threads))
+        else:
+            base_opts = mp_python.BaseOptions(model_asset_path=model_path)
+        return vision.PoseLandmarkerOptions(
+            base_options=base_opts,
+            running_mode=vision.RunningMode.VIDEO,
+            num_poses=1,
+        )
+
     last_fid = 0
     last_ts_ms = -1
+    last_proc_t = 0.0
+    landmarker = None
     try:
-        with vision.PoseLandmarker.create_from_options(options) as landmarker:
+        if delegate == "gpu":
+            try:
+                landmarker = vision.PoseLandmarker.create_from_options(_make_options(True))
+            except Exception as e:
+                print(f"[pose_worker] GPU delegate indisponivel ({e}); fallback CPU", flush=True)
+        if landmarker is None:
+            landmarker = vision.PoseLandmarker.create_from_options(_make_options(False))
+        with landmarker:
             while True:
                 got = shared.read()
                 if got is None:
@@ -133,6 +152,12 @@ def _run_pose_worker(shared_name: str, model_path: str, out_queue, stats=None,
                     time.sleep(0.001)
                     continue
                 last_fid = fid
+                if max_fps and max_fps > 0:
+                    now_t = time.monotonic()
+                    if now_t - last_proc_t < (1.0 / max_fps) - 0.002:
+                        time.sleep(0.001)
+                        continue
+                    last_proc_t = now_t
                 h, w = frame.shape[:2]
                 rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                 mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
@@ -172,12 +197,14 @@ def _run_pose_worker(shared_name: str, model_path: str, out_queue, stats=None,
 
 
 def pose_worker_process(shared_name: str, model_path: str, out_queue, stats=None,
-                        hip_height: float = DEFAULT_HIP_HEIGHT, cpu_num_threads: int | None = None):
+                        hip_height: float = DEFAULT_HIP_HEIGHT, cpu_num_threads: int | None = None,
+                        delegate: str = "gpu", max_fps: float = 30.0):
     """Entrypoint multiprocessing do worker de pose."""
     from camera_ingest import set_pdeathsig
     set_pdeathsig()
+    cv2.setNumThreads(1)
     _run_pose_worker(shared_name, model_path, out_queue, stats=stats, hip_height=hip_height,
-                     cpu_num_threads=cpu_num_threads)
+                     cpu_num_threads=cpu_num_threads, delegate=delegate, max_fps=max_fps)
 
 
 def main() -> int:

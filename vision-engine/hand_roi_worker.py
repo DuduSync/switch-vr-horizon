@@ -196,30 +196,50 @@ def _not_detected(side: str, fid: int, ts_us: int, roi, infer_ms: float = 0.0) -
 
 
 def _run_hand_worker(shared_name: str, pose_slot_name: str, model_path: str,
-                     side: str, out_queue, stats=None, cpu_num_threads: int | None = None):
+                     side: str, out_queue, stats=None, cpu_num_threads: int | None = None,
+                     delegate: str = "gpu", max_fps: float = 15.0):
     import mediapipe as mp
     from mediapipe.tasks import python as mp_python
     from mediapipe.tasks.python import vision
 
     shared = SharedFrame(name=shared_name, create=False)
     slot = PoseSlot(name=pose_slot_name, create=False)
-    base_opts = mp_python.BaseOptions(model_asset_path=model_path)
-    if cpu_num_threads:
-        base_opts = mp_python.BaseOptions(model_asset_path=model_path, cpu_num_threads=int(cpu_num_threads))
-    options = vision.HandLandmarkerOptions(
-        base_options=base_opts,
-        running_mode=vision.RunningMode.IMAGE,
-        num_hands=1,
-        min_hand_detection_confidence=0.15,
-        min_hand_presence_confidence=0.15,
-        min_tracking_confidence=0.15,
-    )
+
+    def _make_options(use_gpu: bool):
+        if use_gpu:
+            base_opts = mp_python.BaseOptions(
+                model_asset_path=model_path,
+                delegate=mp_python.BaseOptions.Delegate.GPU,
+            )
+        elif cpu_num_threads:
+            base_opts = mp_python.BaseOptions(model_asset_path=model_path, cpu_num_threads=int(cpu_num_threads))
+        else:
+            base_opts = mp_python.BaseOptions(model_asset_path=model_path)
+        return vision.HandLandmarkerOptions(
+            base_options=base_opts,
+            running_mode=vision.RunningMode.IMAGE,
+            num_hands=1,
+            min_hand_detection_confidence=0.15,
+            min_hand_presence_confidence=0.15,
+            min_tracking_confidence=0.15,
+        )
+
     last_fid = 0
     last_roi = None
     last_roi_t = 0.0
     retry_phase = 0
+    last_proc_t = 0.0
+    last_retry_t = 0.0
+    landmarker = None
     try:
-        with vision.HandLandmarker.create_from_options(options) as landmarker:
+        if delegate == "gpu":
+            try:
+                landmarker = vision.HandLandmarker.create_from_options(_make_options(True))
+            except Exception as e:
+                print(f"[hand_worker:{side}] GPU delegate indisponivel ({e}); fallback CPU", flush=True)
+        if landmarker is None:
+            landmarker = vision.HandLandmarker.create_from_options(_make_options(False))
+        with landmarker:
             while True:
                 pose = slot.read()
                 if not pose or not pose.get("pose_norm"):
@@ -230,6 +250,12 @@ def _run_hand_worker(shared_name: str, pose_slot_name: str, model_path: str,
                     time.sleep(0.002)
                     continue
                 last_fid = fid
+                if max_fps and max_fps > 0:
+                    now_t = time.monotonic()
+                    if now_t - last_proc_t < (1.0 / max_fps) - 0.002:
+                        time.sleep(0.002)
+                        continue
+                    last_proc_t = now_t
                 ts_us = int(pose.get("ts_us") or time.time_ns() // 1000)
                 w = int(pose.get("width") or 0)
                 h = int(pose.get("height") or 0)
@@ -295,7 +321,9 @@ def _run_hand_worker(shared_name: str, pose_slot_name: str, model_path: str,
                     ny2 = int(min(h, ny1 + side_e))
                     nx1 = max(0, nx2 - int(side_e))
                     ny1 = max(0, ny2 - int(side_e))
-                    if nx2 - nx1 >= 32 and ny2 - ny1 >= 32:
+                    now_retry = time.monotonic()
+                    if nx2 - nx1 >= 32 and ny2 - ny1 >= 32 and now_retry - last_retry_t >= 0.07:
+                        last_retry_t = now_retry
                         rot_cycle = (180, 90, 270, 0)
                         rot_code = rot_cycle[retry_phase % len(rot_cycle)]
                         retry_phase += 1
@@ -353,13 +381,212 @@ def _run_hand_worker(shared_name: str, pose_slot_name: str, model_path: str,
         slot.close(unlink=False)
 
 
+def _run_hand_worker_both(shared_name: str, pose_slot_name: str, model_path: str,
+                          left_queue, right_queue, left_stats, right_stats,
+                          cpu_num_threads: int | None = None, delegate: str = "gpu",
+                          max_fps: float = 15.0):
+    """Um unico HandLandmarker (1 contexto GPU) processa as duas maos em sequencia.
+
+    Economiza ~800 MB de VRAM e um processo em relacao a dois workers separados.
+    """
+    import mediapipe as mp
+    from mediapipe.tasks import python as mp_python
+    from mediapipe.tasks.python import vision
+
+    shared = SharedFrame(name=shared_name, create=False)
+    slot = PoseSlot(name=pose_slot_name, create=False)
+
+    def _make_options(use_gpu: bool):
+        if use_gpu:
+            base_opts = mp_python.BaseOptions(
+                model_asset_path=model_path,
+                delegate=mp_python.BaseOptions.Delegate.GPU,
+            )
+        elif cpu_num_threads:
+            base_opts = mp_python.BaseOptions(model_asset_path=model_path, cpu_num_threads=int(cpu_num_threads))
+        else:
+            base_opts = mp_python.BaseOptions(model_asset_path=model_path)
+        return vision.HandLandmarkerOptions(
+            base_options=base_opts,
+            running_mode=vision.RunningMode.IMAGE,
+            num_hands=1,
+            min_hand_detection_confidence=0.15,
+            min_hand_presence_confidence=0.15,
+            min_tracking_confidence=0.15,
+        )
+
+    landmarker = None
+    if delegate == "gpu":
+        try:
+            landmarker = vision.HandLandmarker.create_from_options(_make_options(True))
+        except Exception as e:
+            print(f"[hand_worker:both] GPU delegate indisponivel ({e}); fallback CPU", flush=True)
+    if landmarker is None:
+        landmarker = vision.HandLandmarker.create_from_options(_make_options(False))
+
+    states = {
+        "left": {"roi": None, "roi_t": 0.0, "phase": 0, "retry_t": 0.0},
+        "right": {"roi": None, "roi_t": 0.0, "phase": 0, "retry_t": 0.0},
+    }
+    queues = {"left": (left_queue, left_stats), "right": (right_queue, right_stats)}
+    last_fid = 0
+    last_proc_t = 0.0
+    try:
+        with landmarker:
+            while True:
+                pose = slot.read()
+                if not pose or not pose.get("pose_norm"):
+                    time.sleep(0.005)
+                    continue
+                fid = int(pose.get("frame_id") or 0)
+                if fid == 0 or fid == last_fid:
+                    time.sleep(0.002)
+                    continue
+                last_fid = fid
+                if max_fps and max_fps > 0:
+                    now_t = time.monotonic()
+                    if now_t - last_proc_t < (1.0 / max_fps) - 0.002:
+                        time.sleep(0.002)
+                        continue
+                    last_proc_t = now_t
+                ts_us = int(pose.get("ts_us") or time.time_ns() // 1000)
+                w = int(pose.get("width") or 0)
+                h = int(pose.get("height") or 0)
+
+                got = None
+                deadline = time.monotonic() + 0.05
+                while time.monotonic() < deadline:
+                    cand = shared.read()
+                    if cand is not None:
+                        frame0, f0, _ = cand
+                        if f0 >= fid and frame0.shape[1] == w and frame0.shape[0] == h:
+                            got = frame0
+                            break
+                    time.sleep(0.002)
+
+                for side in ("left", "right"):
+                    stt = states[side]
+                    q, st = queues[side]
+                    roi = extract_hand_roi(pose["pose_norm"], side, w, h)
+                    now = time.monotonic()
+                    if roi is not None:
+                        stt["roi"] = roi
+                        stt["roi_t"] = now
+                    elif stt["roi"] is not None and (now - stt["roi_t"]) < 0.35:
+                        roi = stt["roi"]
+                    if roi is None or got is None:
+                        _bump(st, 0)
+                        _put_latest(q, _not_detected(side, fid, ts_us, roi), st)
+                        continue
+
+                    def _infer(r, rot_code=0):
+                        x1, y1, x2, y2 = r
+                        crop = got[y1:y2, x1:x2]
+                        if crop.size == 0:
+                            return None, 0.0
+                        if rot_code == 90:
+                            crop = cv2.rotate(crop, cv2.ROTATE_90_CLOCKWISE)
+                        elif rot_code == 180:
+                            crop = cv2.rotate(crop, cv2.ROTATE_180)
+                        elif rot_code == 270:
+                            crop = cv2.rotate(crop, cv2.ROTATE_90_COUNTERCLOCKWISE)
+                        crop256 = cv2.resize(crop, (256, 256), interpolation=cv2.INTER_LINEAR)
+                        mp_img = mp.Image(image_format=mp.ImageFormat.SRGB,
+                                          data=cv2.cvtColor(crop256, cv2.COLOR_BGR2RGB))
+                        t0 = time.perf_counter()
+                        res = landmarker.detect(mp_img)
+                        return res, (time.perf_counter() - t0) * 1000.0
+
+                    result, infer_ms = _infer(roi, 0)
+                    used_roi, used_rot = roi, 0
+                    if result is None or not result.hand_landmarks:
+                        x1, y1, x2, y2 = roi
+                        cx, cy = (x1 + x2) / 2.0, (y1 + y2) / 2.0
+                        side_e = min(max((x2 - x1) * 1.4, 220.0), 480.0)
+                        nx1 = int(max(0, round(cx - side_e / 2.0)))
+                        ny1 = int(max(0, round(cy - side_e / 2.0)))
+                        nx2 = int(min(w, nx1 + side_e))
+                        ny2 = int(min(h, ny1 + side_e))
+                        nx1 = max(0, nx2 - int(side_e))
+                        ny1 = max(0, ny2 - int(side_e))
+                        now_retry = time.monotonic()
+                        if (nx2 - nx1 >= 32 and ny2 - ny1 >= 32 and
+                                now_retry - stt["retry_t"] >= 0.07):
+                            stt["retry_t"] = now_retry
+                            rot_cycle = (180, 90, 270, 0)
+                            rot_code = rot_cycle[stt["phase"] % len(rot_cycle)]
+                            stt["phase"] += 1
+                            res2, ms2 = _infer((nx1, ny1, nx2, ny2), rot_code)
+                            infer_ms += ms2
+                            if res2 is not None and res2.hand_landmarks:
+                                result = res2
+                                used_roi = (nx1, ny1, nx2, ny2)
+                                used_rot = rot_code
+                    if result is not None and result.hand_landmarks:
+                        stt["roi"] = used_roi
+                        stt["roi_t"] = time.monotonic()
+                        x1, y1, x2, y2 = used_roi
+                        norm_lm = result.hand_landmarks[0]
+                        world_lm = (result.hand_world_landmarks[0]
+                                    if result.hand_world_landmarks else norm_lm)
+                        curl = finger_curls([(p.x, p.y, p.z) for p in world_lm])
+                        points = []
+                        for p in norm_lm[:21]:
+                            px, py = float(p.x), float(p.y)
+                            if used_rot == 90:
+                                px, py = py, 1.0 - px
+                            elif used_rot == 180:
+                                px, py = 1.0 - px, 1.0 - py
+                            elif used_rot == 270:
+                                px, py = 1.0 - py, px
+                            points.append([round(px, 4), round(py, 4)])
+                        conf = 0.0
+                        if result.handedness and result.handedness[0]:
+                            conf = float(result.handedness[0][0].score)
+                        if conf < 0.25:
+                            msg = _not_detected(side, fid, ts_us, used_roi, infer_ms)
+                        else:
+                            msg = {
+                                "side": side,
+                                "frame_id": fid,
+                                "ts_us": ts_us,
+                                "detected": True,
+                                "confidence": conf,
+                                "curl": curl,
+                                "points": points,
+                                "roi": [x1, y1, x2, y2],
+                                "infer_ms": infer_ms,
+                            }
+                    else:
+                        msg = _not_detected(side, fid, ts_us, used_roi, infer_ms)
+                    _bump(st, 0)
+                    _put_latest(q, msg, st)
+    finally:
+        shared.close(unlink=False)
+        slot.close(unlink=False)
+
+
+def hand_worker_both_process(shared_name: str, pose_slot_name: str, model_path: str,
+                             left_queue, right_queue, left_stats=None, right_stats=None,
+                             cpu_num_threads: int | None = None, delegate: str = "gpu",
+                             max_fps: float = 15.0):
+    from camera_ingest import set_pdeathsig
+    set_pdeathsig()
+    cv2.setNumThreads(1)
+    _run_hand_worker_both(shared_name, pose_slot_name, model_path, left_queue, right_queue,
+                          left_stats, right_stats, cpu_num_threads=cpu_num_threads,
+                          delegate=delegate, max_fps=max_fps)
+
+
 def hand_worker_process(shared_name: str, pose_slot_name: str, model_path: str,
-                        side: str, out_queue, stats=None, cpu_num_threads: int | None = None):
+                        side: str, out_queue, stats=None, cpu_num_threads: int | None = None,
+                        delegate: str = "gpu", max_fps: float = 15.0):
     """Entrypoint multiprocessing do worker de mao (side = 'left'/'right')."""
     from camera_ingest import set_pdeathsig
     set_pdeathsig()
+    cv2.setNumThreads(1)
     _run_hand_worker(shared_name, pose_slot_name, model_path, side, out_queue, stats=stats,
-                     cpu_num_threads=cpu_num_threads)
+                     cpu_num_threads=cpu_num_threads, delegate=delegate, max_fps=max_fps)
 
 
 def main() -> int:
