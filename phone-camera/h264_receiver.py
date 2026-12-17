@@ -1,0 +1,208 @@
+#!/usr/bin/env python3
+"""Recebe stream H.264 do app Android via TCP (drop-oldest) e publica frames BGR
+na SharedMemory do vision-engine, com decode em thread separada (PyAV).
+
+Protocolo (AWB-like, big-endian):
+  header 18 bytes: magic u16 0x4157 | version u8 1 | msg_type u8 | flags u16 |
+                   timestamp_us u64 | payload_len u32
+  msg_type: 0x02 AUTH (JSON {"t": token}), 0x06 VIDEO_CONFIG (JSON width/height/
+            fps/rotation/...), 0x07 VIDEO_FRAME (payload H.264 Annex-B)
+  flags frame: 0x0001 keyframe, 0x0002 codec config (SPS/PPS)
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import queue
+import struct
+import threading
+import time
+
+import cv2
+import numpy as np
+
+MAGIC = 0x4157
+VERSION = 1
+HEADER_FMT = ">HBBHQI"
+HEADER_LEN = struct.calcsize(HEADER_FMT)
+MSG_AUTH = 0x02
+MSG_VIDEO_CONFIG = 0x06
+MSG_VIDEO_FRAME = 0x07
+FLAG_KEYFRAME = 0x0001
+FLAG_CODEC_CONFIG = 0x0002
+MAX_PAYLOAD = 8 * 1024 * 1024
+
+
+def parse_header(hdr: bytes):
+    magic, version, msg_type, flags, ts_us, plen = struct.unpack(HEADER_FMT, hdr)
+    if magic != MAGIC:
+        raise ValueError(f"magic invalido: 0x{magic:04x}")
+    if version != VERSION:
+        raise ValueError(f"versao nao suportada: {version}")
+    if plen > MAX_PAYLOAD:
+        raise ValueError(f"payload grande demais: {plen}")
+    return msg_type, flags, ts_us, plen
+
+
+def build_packet(msg_type: int, flags: int, ts_us: int, payload: bytes) -> bytes:
+    return struct.pack(HEADER_FMT, MAGIC, VERSION, msg_type, flags, ts_us, len(payload)) + payload
+
+
+class H264StreamServer:
+    """TCP server: cada conexão manda AUTH+VIDEO_CONFIG+H264; decode em thread."""
+
+    def __init__(self, token: str, shared, state, rotate_default: int = 90):
+        self.token = token
+        self.shared = shared
+        self.state = state
+        self.rotate_default = rotate_default
+        self.server: asyncio.AbstractServer | None = None
+        self.clients = 0
+        self._frames_q: queue.Queue = queue.Queue(maxsize=2)
+        self._stop = threading.Event()
+        self._decode_thread: threading.Thread | None = None
+        self._last_frame_meta = {"width": 0, "height": 0, "fps": 0}
+        self._auth_ok = threading.Event()
+        self._rotation: int = rotate_default
+        self.dropped = 0
+        self.decoded = 0
+        self.decode_errors = 0
+        self.last_error: str | None = None
+        self._start_decode_thread()
+
+    def _start_decode_thread(self):
+        self._decode_thread = threading.Thread(target=self._decode_loop, name="h264-decode", daemon=True)
+        self._decode_thread.start()
+
+    def _rotate(self, frame_bgr: np.ndarray) -> np.ndarray:
+        rot = self._rotation % 360
+        if rot == 90:
+            return cv2.rotate(frame_bgr, cv2.ROTATE_90_CLOCKWISE)
+        if rot == 180:
+            return cv2.rotate(frame_bgr, cv2.ROTATE_180)
+        if rot == 270:
+            return cv2.rotate(frame_bgr, cv2.ROTATE_90_COUNTERCLOCKWISE)
+        return frame_bgr
+
+    def _fit(self, frame_bgr: np.ndarray) -> np.ndarray:
+        cap = self.shared.capacity
+        h, w = frame_bgr.shape[:2]
+        if w * h * 3 <= cap:
+            return frame_bgr
+        scale = (cap / 3 / (w * h)) ** 0.5
+        return cv2.resize(frame_bgr, (max(1, int(w * scale)), max(1, int(h * scale))),
+                          interpolation=cv2.INTER_AREA)
+
+    def _decode_loop(self):
+        try:
+            import av  # PyAV
+        except Exception as e:  # pragma: no cover
+            self.last_error = f"PyAV indisponivel: {e}"
+            print(f"[h264] ERRO: {self.last_error}", flush=True)
+            return
+        decoder = None
+        last_ts = time.time_ns() // 1000
+        while not self._stop.is_set():
+            try:
+                item = self._frames_q.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            flags, payload, ts_us = item
+            if decoder is None:
+                try:
+                    decoder = av.CodecContext.create("h264", "r")
+                except Exception as e:
+                    self.last_error = f"decoder init: {e}"
+                    self.decode_errors += 1
+                    continue
+            try:
+                pkt = av.Packet(payload)
+                pkt.pts = None
+                frames = decoder.decode(pkt)
+                if not frames:
+                    continue
+                frame = frames[-1]
+                bgr = frame.to_ndarray(format="bgr24")
+            except Exception as e:
+                self.decode_errors += 1
+                self.last_error = str(e)[:200]
+                # Recomeça o decoder no próximo keyframe
+                decoder = None
+                continue
+            bgr = self._rotate(np.ascontiguousarray(bgr))
+            bgr = self._fit(bgr)
+            data_ts = int(ts_us) if ts_us else (time.time_ns() // 1000)
+            self.shared.write(bgr, data_ts)
+            self.decoded += 1
+            h, w = bgr.shape[:2]
+            self.state.mark_h264(w, h)
+            self._last_frame_meta.update({"width": w, "height": h})
+
+    async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+        peer = writer.get_extra_info("peername")
+        authorized = False
+        self.clients += 1
+        print(f"[h264] cliente conectado {peer}", flush=True)
+        try:
+            while not self._stop.is_set():
+                hdr = await reader.readexactly(HEADER_LEN)
+                msg_type, flags, ts_us, plen = parse_header(hdr)
+                payload = await reader.readexactly(plen) if plen else b""
+                if msg_type == MSG_AUTH:
+                    try:
+                        msg = json.loads(payload.decode("utf-8"))
+                    except ValueError:
+                        msg = {}
+                    if msg.get("t") != self.token:
+                        print(f"[h264] auth invalido de {peer}", flush=True)
+                        break
+                    authorized = True
+                    print(f"[h264] auth ok de {peer}", flush=True)
+                    continue
+                if not authorized:
+                    continue
+                if msg_type == MSG_VIDEO_CONFIG:
+                    try:
+                        cfg = json.loads(payload.decode("utf-8"))
+                    except ValueError:
+                        cfg = {}
+                    rot = cfg.get("rotation")
+                    if isinstance(rot, (int, float)):
+                        self._rotation = int(rot) % 360
+                    print(f"[h264] config {cfg} rot={self._rotation}", flush=True)
+                    continue
+                if msg_type == MSG_VIDEO_FRAME:
+                    try:
+                        self._frames_q.put_nowait((flags, payload, ts_us))
+                    except queue.Full:
+                        # drop-oldest: descarta o mais antigo e coloca o novo
+                        try:
+                            self._frames_q.get_nowait()
+                            self.dropped += 1
+                        except queue.Empty:
+                            pass
+                        try:
+                            self._frames_q.put_nowait((flags, payload, ts_us))
+                        except queue.Full:
+                            self.dropped += 1
+        except (asyncio.IncompleteReadError, ConnectionError, ValueError) as e:
+            print(f"[h264] conexao {peer} encerrada: {e}", flush=True)
+        finally:
+            self.clients = max(0, self.clients - 1)
+            try:
+                writer.close()
+                await writer.wait_closed()
+            except Exception:
+                pass
+            print(f"[h264] cliente desconectado {peer}", flush=True)
+
+    async def start(self, host: str, port: int):
+        self.server = await asyncio.start_server(self._handle, host, port)
+        print(f"[h264] TCP em {host}:{port} (H.264 hardware do celular -> PyAV -> SharedMemory)", flush=True)
+
+    async def stop(self):
+        self._stop.set()
+        if self.server is not None:
+            self.server.close()
+            await self.server.wait_closed()

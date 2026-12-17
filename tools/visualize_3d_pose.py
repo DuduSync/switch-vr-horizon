@@ -181,7 +181,7 @@ def draw(frame, yaw, fps, source):
 
 def main():
     ap = argparse.ArgumentParser(description="Debug 3D do esqueleto + mãos (visão UDP JSON / demo)")
-    ap.add_argument("--port", type=int, default=29740)
+    ap.add_argument("--port", type=int, default=29741)
     ap.add_argument("--bind", default="127.0.0.1")
     ap.add_argument("--demo", action="store_true", help="gera dados sintéticos sem rede")
     ap.add_argument("--frames", type=int, default=0, help="roda N frames e sai (0 = infinito)")

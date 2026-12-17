@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import io
+import json
 import secrets
 import socket
 import ssl
@@ -30,6 +31,11 @@ from aiohttp import WSMsgType, web
 BASE_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(BASE_DIR.parent / "vision-engine"))
 from camera_ingest import SharedFrame  # noqa: E402
+from calibration import Calibration  # noqa: E402
+from filters import OneEuroFilter, OneEuroVec3  # noqa: E402
+from hand_roi_worker import finger_curls  # noqa: E402
+from h264_receiver import H264StreamServer  # noqa: E402
+from pose_worker import BODY_JOINTS, make_body  # noqa: E402
 
 TLS_DIR = Path.home() / ".local" / "share" / "swvr" / "tls"
 CERT_FILE = TLS_DIR / "cert.pem"
@@ -106,9 +112,26 @@ class State:
         self.last_frame_mono: float | None = None
         self.session_frames = 0
         self.clients = 0
-        self._times: deque[float] = deque(maxlen=120)
+        self.mode = "camera"
+        self.udp_rejected = 0
+        self._times: deque[float] = deque(maxlen=180)
 
     def mark(self, w: int, h: int) -> None:
+        self.frames += 1
+        self.width, self.height = w, h
+        now = time.monotonic()
+        self.last_frame_mono = now
+        self._times.append(now)
+
+    def mark_landmarks(self) -> None:
+        self.mode = "landmarks"
+        self.frames += 1
+        now = time.monotonic()
+        self.last_frame_mono = now
+        self._times.append(now)
+
+    def mark_h264(self, w: int, h: int) -> None:
+        self.mode = "h264"
         self.frames += 1
         self.width, self.height = w, h
         now = time.monotonic()
@@ -126,18 +149,22 @@ class State:
 
     def status(self) -> dict:
         age = None
+        recent = False
         if self.last_frame_mono is not None:
             age = time.monotonic() - self.last_frame_mono
+            recent = age < 2.0
         return {
             "url": self.url,
             "shm": self.shm_name,
-            "connected": self.clients > 0,
+            "mode": self.mode,
+            "connected": self.clients > 0 or recent,
             "clients": self.clients,
             "frames": self.frames,
             "fps": round(self.fps(), 1),
             "width": self.width,
             "height": self.height,
             "last_frame_age_s": None if age is None else round(age, 3),
+            "udp_rejected": self.udp_rejected,
         }
 
 
@@ -147,6 +174,138 @@ def fit_frame(frame: np.ndarray, max_w: int, max_h: int) -> np.ndarray:
         return frame
     scale = min(max_w / w, max_h / h)
     return cv2.resize(frame, (max(1, int(w * scale)), max(1, int(h * scale))), interpolation=cv2.INTER_AREA)
+
+
+class LandmarkForwarder:
+    """Recebe landmarks do app Android (MediaPipe on-device) por UDP, aplica One Euro
+    e encaminha o JSON de visao pro pc-daemon (UDP 29740) e pro viewer 3D (29741)."""
+
+    def __init__(self, token: str, state: State, args):
+        body_height = float(getattr(args, "body_height", 1.75))
+        self.token = token
+        self.state = state
+        self.calib = Calibration.from_body_height(body_height)
+        self.body_height = body_height
+        self.daemon_addr = (args.daemon_host, args.daemon_port)
+        self.viewer_addr = ("127.0.0.1", args.viewer_port) if args.viewer_port else None
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.setblocking(False)
+        self.body_filters = {k: OneEuroVec3(1.2, 0.04) for k in BODY_JOINTS if not k.endswith("_wrist")}
+        self.wrist_filters = {"left": OneEuroVec3(1.8, 0.08), "right": OneEuroVec3(1.8, 0.08)}
+        self.head_filter = OneEuroVec3(1.2, 0.04)
+        self.curl_filters = {
+            "left": [OneEuroFilter(2.0, 0.15) for _ in range(5)],
+            "right": [OneEuroFilter(2.0, 0.15) for _ in range(5)],
+        }
+        self.last_wrist = {"left": [0.0, 0.0, 0.0], "right": [0.0, 0.0, 0.0]}
+        self.hand_streak = {"left": 0, "right": 0}
+        self.hand_confirm = max(1, int(getattr(args, "hand_confirm", 2)))
+        self.dropped = 0
+        self.sent = 0
+
+    def _build_payload(self, msg: dict, t: float) -> dict | None:
+        pose_norm = msg.get("pose_norm") or []
+        pose_world = msg.get("pose_world") or []
+        if len(pose_norm) < 33 or len(pose_world) < 33:
+            return None
+        converted = make_body(pose_world, pose_norm, hip_height=self.calib.hip_height)
+        raw_body = converted["body"]
+        raw_head = converted["head_pos"]
+        body_out = {}
+        for key in BODY_JOINTS:
+            val = raw_body.get(key)
+            if val is None:
+                body_out[key] = None
+            elif key.endswith("_wrist"):
+                side = "left" if key.startswith("left") else "right"
+                body_out[key] = self.wrist_filters[side].filter(val, t)
+            else:
+                body_out[key] = self.body_filters[key].filter(val, t)
+        head_out = self.head_filter.filter(raw_head, t) if raw_head else None
+        pose_world_out = []
+        for i, p in enumerate(pose_world):
+            vis = float(pose_norm[i][3]) if i < len(pose_norm) and len(pose_norm[i]) >= 4 else 1.0
+            pose_world_out.append([float(p[0]), float(p[1]), float(p[2]), vis])
+
+        hands_out = {}
+        for side, key in (("left", "left_hand"), ("right", "right_hand")):
+            hm = msg.get(side) or {}
+            raw_det = bool(hm.get("detected")) and len(hm.get("world") or []) >= 21
+            if raw_det:
+                self.hand_streak[side] += 1
+            else:
+                self.hand_streak[side] = 0
+            wrist = body_out.get(f"{side}_wrist")
+            if wrist is None:
+                wrist = self.last_wrist[side]
+            else:
+                self.last_wrist[side] = wrist
+            if raw_det and self.hand_streak[side] >= self.hand_confirm:
+                raw_curl = finger_curls(hm.get("world"))
+                curl = [self.curl_filters[side][i].filter(float(raw_curl[i]), t) for i in range(5)]
+                hands_out[key] = {
+                    "detected": True,
+                    "confidence": float(hm.get("confidence", 0.0)),
+                    "wrist": list(wrist),
+                    "curl": curl,
+                    "roi": hm.get("roi"),
+                }
+            else:
+                hands_out[key] = {
+                    "detected": False,
+                    "confidence": 0.0,
+                    "wrist": list(wrist),
+                    "curl": [0.0] * 5,
+                    "roi": hm.get("roi") if raw_det else None,
+                }
+        return {
+            "ts_us": int(msg.get("ts_us") or time.time_ns() // 1000),
+            "frame_id": int(msg.get("frame_id", self.state.frames)),
+            "head_pos": head_out,
+            "pose_world": pose_world_out,
+            "pose_norm": [[float(v) for v in lm[:4]] for lm in pose_norm],
+            "body": body_out,
+            "left_hand": hands_out["left_hand"],
+            "right_hand": hands_out["right_hand"],
+        }
+
+    def handle(self, data: bytes) -> None:
+        try:
+            msg = json.loads(data.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            self.state.udp_rejected += 1
+            return
+        if not isinstance(msg, dict) or msg.get("t") != self.token:
+            self.state.udp_rejected += 1
+            return
+        t = time.monotonic()
+        payload = self._build_payload(msg, t)
+        if payload is None:
+            self.state.udp_rejected += 1
+            return
+        raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        try:
+            self.sock.sendto(raw, self.daemon_addr)
+            if self.viewer_addr is not None:
+                self.sock.sendto(raw, self.viewer_addr)
+            self.sent += 1
+        except OSError:
+            self.dropped += 1
+        self.state.mark_landmarks()
+
+    def close(self) -> None:
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+class LandmarkProtocol(asyncio.DatagramProtocol):
+    def __init__(self, forwarder: LandmarkForwarder):
+        self.forwarder = forwarder
+
+    def datagram_received(self, data: bytes, addr) -> None:
+        self.forwarder.handle(data)
 
 
 def make_app(args, token: str, ip: str, shared: SharedFrame, state: State) -> web.Application:
@@ -231,10 +390,18 @@ def main() -> None:
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=8443)
     ap.add_argument("--frame-shm", default="swvr_frame_phone")
-    ap.add_argument("--width", type=int, default=1920)
-    ap.add_argument("--height", type=int, default=1080)
+    ap.add_argument("--width", type=int, default=1280)
+    ap.add_argument("--height", type=int, default=1280)
     ap.add_argument("--token", default=None, help="token fixo (default: aleatório por sessão)")
     ap.add_argument("--no-qr-terminal", action="store_true", help="não desenhar o QR no terminal")
+    ap.add_argument("--udp-port", type=int, default=29760, help="porta UDP que recebe landmarks do app Android")
+    ap.add_argument("--daemon-host", default="127.0.0.1")
+    ap.add_argument("--daemon-port", type=int, default=29740, help="UDP do pc-daemon (JSON de visao)")
+    ap.add_argument("--viewer-port", type=int, default=29741, help="UDP de copia pro visualizador 3D (0 desliga)")
+    ap.add_argument("--h264-port", type=int, default=29770, help="TCP do stream H.264 do app Android (0 desliga)")
+    ap.add_argument("--h264-rotation", type=int, default=90, help="rotacao default do H264 em graus (0/90/180/270)")
+    ap.add_argument("--body-height", type=float, default=1.75)
+    ap.add_argument("--hand-confirm", type=int, default=2, help="frames consecutivos p/ confirmar mao (anti-falso-positivo)")
     args = ap.parse_args()
 
     ip = lan_ip()
@@ -252,10 +419,43 @@ def main() -> None:
     if not args.no_qr_terminal:
         print_qr_terminal(url)
 
-    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    ctx.load_cert_chain(certfile=str(CERT_FILE), keyfile=str(KEY_FILE))
+    forwarder = LandmarkForwarder(token, state, args)
+    h264_server = H264StreamServer(token, shared, state, rotate_default=args.h264_rotation) if args.h264_port else None
+
+    async def run_all() -> None:
+        loop = asyncio.get_running_loop()
+        try:
+            udp_transport, _ = await loop.create_datagram_endpoint(
+                lambda: LandmarkProtocol(forwarder), local_addr=(args.host, args.udp_port)
+            )
+            print(f"[udp] landmarks em {args.host}:{args.udp_port} -> daemon {args.daemon_host}:{args.daemon_port}"
+                  + (f" + viewer {args.viewer_port}" if args.viewer_port else ""))
+        except OSError as e:
+            udp_transport = None
+            print(f"[udp] AVISO: nao consegui abrir UDP {args.udp_port}: {e}", file=sys.stderr)
+        if h264_server is not None:
+            try:
+                await h264_server.start(args.host, args.h264_port)
+            except OSError as e:
+                print(f"[h264] AVISO: nao consegui abrir TCP {args.h264_port}: {e}", file=sys.stderr)
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(certfile=str(CERT_FILE), keyfile=str(KEY_FILE))
+        runner = web.AppRunner(app, access_log=None)
+        await runner.setup()
+        site = web.TCPSite(runner, args.host, args.port, ssl_context=ctx)
+        await site.start()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            if udp_transport is not None:
+                udp_transport.close()
+            if h264_server is not None:
+                await h264_server.stop()
+            forwarder.close()
+            await runner.cleanup()
+
     try:
-        web.run_app(app, host=args.host, port=args.port, ssl_context=ctx, print=None, access_log=None)
+        asyncio.run(run_all())
     except KeyboardInterrupt:
         pass
 

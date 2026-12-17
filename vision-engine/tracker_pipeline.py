@@ -17,6 +17,9 @@ import sys
 import time
 from pathlib import Path
 
+import cv2
+import numpy as np
+
 from calibration import Calibration
 from camera_ingest import HEADER_FMT, LatestFrameCapture, PoseSlot, SharedFrame
 from filters import OneEuroFilter, OneEuroVec3
@@ -24,6 +27,51 @@ from hand_roi_worker import hand_worker_process
 from pose_worker import BODY_JOINTS, pose_worker_process
 
 SEND_MIN_INTERVAL = 1.0 / 60.0
+WINDOW_NAME = "SwitchVR Vision (MediaPipe)"
+POSE_LINKS = (
+    (11, 12), (11, 13), (13, 15), (12, 14), (14, 16),
+    (11, 23), (12, 24), (23, 24), (23, 25), (25, 27),
+    (24, 26), (26, 28), (27, 31), (28, 32),
+    (0, 2), (0, 5), (2, 5), (2, 7), (5, 8), (0, 1), (0, 4),
+)
+
+
+def draw_debug_frame(frame_bgr, payload: dict, extra: str = ""):
+    """Desenha esqueleto MediaPipe (pose_norm) e ROIs/curls das maos sobre o frame."""
+    vis = frame_bgr.copy()
+    h, w = vis.shape[:2]
+    pose_norm = payload.get("pose_norm") or []
+    pts = {}
+    for i, lm in enumerate(pose_norm):
+        if len(lm) < 4:
+            continue
+        x = int(float(lm[0]) * w)
+        y = int(float(lm[1]) * h)
+        vis_conf = float(lm[3])
+        pts[i] = (x, y, vis_conf)
+        if 0 <= x < w and 0 <= y < h:
+            color = (0, 255, 0) if vis_conf >= 0.5 else (0, 140, 255)
+            cv2.circle(vis, (x, y), 4, color, -1, cv2.LINE_AA)
+    for a, b in POSE_LINKS:
+        if a in pts and b in pts and pts[a][2] >= 0.5 and pts[b][2] >= 0.5:
+            cv2.line(vis, (pts[a][0], pts[a][1]), (pts[b][0], pts[b][1]), (255, 200, 0), 2, cv2.LINE_AA)
+    # Maos: ROI + barras de curl
+    for side, label, color in (("left_hand", "E", (255, 120, 255)), ("right_hand", "D", (0, 220, 255))):
+        hd = payload.get(side) or {}
+        roi = hd.get("roi")
+        if roi and hd.get("detected") and len(roi) == 4:
+            x1, y1, x2, y2 = [int(v) for v in roi]
+            cv2.rectangle(vis, (x1, y1), (x2, y2), color, 2)
+            conf = float(hd.get("confidence", 0.0))
+            cv2.putText(vis, f"{label} {conf:.2f}", (max(4, x1), max(24, y1 - 8)),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2, cv2.LINE_AA)
+            curls = hd.get("curl") or []
+            for i, c in enumerate(curls[:5]):
+                bx = max(4, x1) + i * 14
+                by = min(h - 6, y2 + 10 + int((1.0 - float(c)) * 40))
+                cv2.rectangle(vis, (bx, by), (bx + 10, min(h - 4, y2 + 50)), color, -1)
+    cv2.putText(vis, extra, (10, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2, cv2.LINE_AA)
+    return vis
 
 
 def _drain_latest(q, latest):
@@ -50,6 +98,10 @@ def main() -> int:
     ap.add_argument("--body-height", type=float, default=1.75)
     ap.add_argument("--calib-file", default="calibration.json")
     ap.add_argument("--no-hands", action="store_true")
+    ap.add_argument("--show", action="store_true",
+                    help="abre janela de preview com o esqueleto MediaPipe desenhado sobre o video (tecla Q fecha)")
+    ap.add_argument("--hand-confirm", type=int, default=2,
+                    help="frames consecutivos p/ confirmar mao detectada (anti-falso-positivo; 1 desliga)")
     ap.add_argument("--seconds", type=float, default=0.0, help="tempo de execucao (0 = infinito)")
     ap.add_argument("--max-queue", type=int, default=4)
     args = ap.parse_args()
@@ -87,6 +139,12 @@ def main() -> int:
         capture.start()
     slot_name = f"swvr_pose_{tag}"
     pose_slot = PoseSlot(name=slot_name, create=True)
+    preview_sf = attached_frame
+    if args.show and preview_sf is None:
+        try:
+            preview_sf = SharedFrame(name=frame_name, create=False)
+        except FileNotFoundError:
+            preview_sf = None
 
     pose_q = ctx.Queue(maxsize=args.max_queue)
     hand_queues = {"left": ctx.Queue(maxsize=args.max_queue),
@@ -122,6 +180,7 @@ def main() -> int:
                     "right": [OneEuroFilter(2.0, 0.15) for _ in range(5)]}
     last_wrist = {"left": [0.0, 0.0, 0.0], "right": [0.0, 0.0, 0.0]}
     last_hand = {"left": None, "right": None}
+    hand_streak = {"left": 0, "right": 0}
 
     latest_pose = None
     last_send_t = 0.0
@@ -140,6 +199,10 @@ def main() -> int:
             last_wrist[side] = wrist
         msg = last_hand[side]
         if msg and msg.get("detected"):
+            hand_streak[side] += 1
+        else:
+            hand_streak[side] = 0
+        if msg and msg.get("detected") and hand_streak[side] >= max(1, args.hand_confirm):
             raw = msg.get("curl") or [0.0] * 5
             curl = [curl_filters[side][i].filter(float(raw[i]), t) for i in range(5)]
             return {
@@ -147,8 +210,10 @@ def main() -> int:
                 "confidence": float(msg.get("confidence", 0.0)),
                 "wrist": list(wrist),
                 "curl": curl,
+                "roi": msg.get("roi"),
             }
-        return {"detected": False, "confidence": 0.0, "wrist": list(wrist), "curl": [0.0] * 5}
+        return {"detected": False, "confidence": 0.0, "wrist": list(wrist), "curl": [0.0] * 5,
+                "roi": msg.get("roi") if msg and msg.get("detected") else None}
 
     attached_last_fid = 0
     attached_last_t = time.monotonic()
@@ -241,6 +306,7 @@ def main() -> int:
                             "frame_id": int(latest_pose.get("frame_id", 0)),
                             "head_pos": head_out,
                             "pose_world": pose_world_out,
+                            "pose_norm": [[float(v) for v in lm[:4]] for lm in pose_norm],
                             "body": body_out,
                             "left_hand": build_hand("left", body_out, t),
                             "right_hand": build_hand("right", body_out, t),
@@ -253,6 +319,21 @@ def main() -> int:
                         except OSError:
                             pass
                         last_send_t = t
+
+                        if args.show and preview_sf is not None:
+                            got_vis = preview_sf.read()
+                            if got_vis is not None:
+                                shown = draw_debug_frame(
+                                    got_vis[0], payload,
+                                    extra=f"pose {latest_pose.get('infer_ms', 0.0):.0f}ms "
+                                          f"sent={frames_sent} cap={current_cap_fps():.1f}fps")
+                                try:
+                                    cv2.imshow(WINDOW_NAME, shown)
+                                    if (cv2.waitKey(1) & 0xFF) == ord("q"):
+                                        break
+                                except cv2.error as e:
+                                    print(f"[pipeline] preview desativado (sem display?): {e}", file=sys.stderr)
+                                    args.show = False
 
             now = time.monotonic()
             if now - last_stats >= 2.0:
@@ -284,6 +365,13 @@ def main() -> int:
             capture.close(unlink=True)
         if attached_frame is not None:
             attached_frame.close(unlink=False)
+        elif preview_sf is not None:
+            preview_sf.close(unlink=False)
+        if args.show:
+            try:
+                cv2.destroyAllWindows()
+            except cv2.error:
+                pass
         pose_slot.close(unlink=True)
         for q in [pose_q, *hand_queues.values()]:
             try:

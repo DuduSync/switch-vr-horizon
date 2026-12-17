@@ -31,7 +31,7 @@ python3 tools/udp_packet_inspector.py --bind 127.0.0.1 --port 29799 --verbose
 
 ## `visualize_3d_pose.py`
 
-Debug 3D do esqueleto + mãos antes do SteamVR. Escuta o JSON de visão em UDP `127.0.0.1:29740` (ou `--demo` sem rede). Requer `cv2` e `numpy` (`vision-engine/.venv/bin/python`).
+Debug 3D do esqueleto + mãos antes do SteamVR. Escuta o JSON de visão em UDP `127.0.0.1:29741` (o `phone-camera/server.py` encaminha uma cópia para essa porta; ou use `--demo` sem rede). Requer `cv2` e `numpy` (`vision-engine/.venv/bin/python`).
 
 ```bash
 # demo headless salvando o último frame
