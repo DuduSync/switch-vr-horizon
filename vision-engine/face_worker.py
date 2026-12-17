@@ -267,6 +267,8 @@ def _run_face_worker(shared_name: str, pose_slot_name: str, model_path: str,
 
 def face_worker_process(shared_name: str, pose_slot_name: str, model_path: str,
                         out_queue, stats=None, cpu_num_threads: int | None = None):
+    from camera_ingest import set_pdeathsig
+    set_pdeathsig()
     _run_face_worker(shared_name, pose_slot_name, model_path, out_queue,
                      stats=stats, cpu_num_threads=cpu_num_threads)
 

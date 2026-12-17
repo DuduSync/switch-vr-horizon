@@ -51,6 +51,8 @@ class H264Streamer(
     private var socket: Socket? = null
     @Volatile
     private var out: OutputStream? = null
+    @Volatile
+    private var reader: Thread? = null
 
     private var awaitingKeyframe = false
     private var framesSent = 0L
@@ -191,6 +193,28 @@ class H264Streamer(
                     onError(null)
                     onConnected(true)
                     onNeedKeyframe()
+                    // canal reverso: servidor manda 'K' quando precisa de keyframe (fila cheia/erro)
+                    val sockRef = socket
+                    if (sockRef != null) {
+                        reader?.let { runCatching { it.interrupt() } }
+                        reader = Thread({
+                            try {
+                                val inp = sockRef.getInputStream()
+                                val buf = ByteArray(16)
+                                while (running && socket === sockRef && !sockRef.isClosed) {
+                                    val n = inp.read(buf)
+                                    if (n <= 0) break
+                                    for (i in 0 until n) {
+                                        if (buf[i] == 'K'.code.toByte()) {
+                                            Log.i(TAG, "keyframe remoto solicitado")
+                                            onNeedKeyframe()
+                                        }
+                                    }
+                                }
+                            } catch (_: Exception) {
+                            }
+                        }, "h264-reverse").apply { isDaemon = true; start() }
+                    }
                 } catch (e: Exception) {
                     val msg = "Sem conexão TCP com $host:$port (${e.javaClass.simpleName}). Reconectando…"
                     if (msg != lastErrMsg) {

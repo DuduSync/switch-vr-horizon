@@ -356,6 +356,8 @@ def _run_hand_worker(shared_name: str, pose_slot_name: str, model_path: str,
 def hand_worker_process(shared_name: str, pose_slot_name: str, model_path: str,
                         side: str, out_queue, stats=None, cpu_num_threads: int | None = None):
     """Entrypoint multiprocessing do worker de mao (side = 'left'/'right')."""
+    from camera_ingest import set_pdeathsig
+    set_pdeathsig()
     _run_hand_worker(shared_name, pose_slot_name, model_path, side, out_queue, stats=stats,
                      cpu_num_threads=cpu_num_threads)
 

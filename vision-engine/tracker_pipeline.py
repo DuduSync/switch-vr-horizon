@@ -12,6 +12,7 @@ import argparse
 import json
 import multiprocessing as mp
 import queue
+import signal
 import socket
 import struct
 import sys
@@ -126,7 +127,13 @@ def _drain_latest(q, latest):
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Pipeline MediaPipe Pose+Hands -> UDP JSON")
+    def _sigterm(_signum, _frame):
+        raise KeyboardInterrupt
+    try:
+        signal.signal(signal.SIGTERM, _sigterm)
+    except Exception:
+        pass
+    ap = argparse.ArgumentParser(description="Pipeline MediaPipe Pose+Hands+Face -> UDP JSON")
     ap.add_argument("--source", default="0", help="indice webcam, URL RTSP/MJPEG ou arquivo de video")
     ap.add_argument("--frame-shm", default="",
                     help="usa uma SharedFrame existente (ex.: swvr_frame_phone do phone-camera) em vez de abrir camera")
@@ -147,7 +154,7 @@ def main() -> int:
                     help="frames consecutivos p/ confirmar mao detectada (0/1 desliga; 2 = anti-falso-positivo)")
     ap.add_argument("--publish-overlay", default="",
                     help="publica o frame anotado (esqueleto+ROIs) numa SharedFrame (ex.: swvr_frame_overlay) pro dashboard")
-    ap.add_argument("--pose-threads", type=int, default=8,
+    ap.add_argument("--pose-threads", type=int, default=6,
                     help="threads XNNPACK do PoseLandmarker por worker (0 = default)")
     ap.add_argument("--hand-threads", type=int, default=4,
                     help="threads XNNPACK do HandLandmarker por worker (0 = default)")

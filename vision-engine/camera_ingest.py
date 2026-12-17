@@ -31,6 +31,17 @@ POSE_HEADER_SIZE = 64
 POSE_MAX_BYTES = 256 * 1024
 
 
+def set_pdeathsig():
+    """Garante que workers multiprocessing morram junto com o processo pai (Linux)."""
+    try:
+        import ctypes
+        import signal as _signal
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        libc.prctl(1, _signal.SIGTERM)  # PR_SET_PDEATHSIG
+    except Exception:
+        pass
+
+
 class SharedFrame:
     def __init__(self, name: str | None = None, create: bool = False, max_bytes: int = 1920 * 1080 * 3):
         if create:

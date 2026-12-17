@@ -174,6 +174,8 @@ def _run_pose_worker(shared_name: str, model_path: str, out_queue, stats=None,
 def pose_worker_process(shared_name: str, model_path: str, out_queue, stats=None,
                         hip_height: float = DEFAULT_HIP_HEIGHT, cpu_num_threads: int | None = None):
     """Entrypoint multiprocessing do worker de pose."""
+    from camera_ingest import set_pdeathsig
+    set_pdeathsig()
     _run_pose_worker(shared_name, model_path, out_queue, stats=stats, hip_height=hip_height,
                      cpu_num_threads=cpu_num_threads)
 

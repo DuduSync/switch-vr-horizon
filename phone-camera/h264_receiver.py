@@ -70,11 +70,13 @@ class H264StreamServer:
         self.server: asyncio.AbstractServer | None = None
         self.clients = 0
         self.session = 0
-        # fila grande o bastante para NUNCA descartar um P-frame no meio do GOP
-        # (descartar referencia corrompe os macroblocos seguintes = "derretida").
-        # Se ainda encher, reseta o decoder e so retoma no proximo keyframe.
-        qsize = 120
-        self._frames_q: queue.Queue = queue.Queue(maxsize=qsize)
+        # Fila curta para baixa latencia (4 frames = ~66ms); se encher, NUNCA
+        # descarta um P-frame solto: reseta o decoder, pede keyframe ao celular
+        # (byte 'K' pelo TCP) e so retoma no proximo keyframe.
+        self._frames_q: queue.Queue = queue.Queue(maxsize=4)
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self.key_requests = 0
+        self._last_key_req_t = 0.0
         self._stop = threading.Event()
         self._decode_thread: threading.Thread | None = None
         self._rotation: int = rotate_default
@@ -178,6 +180,7 @@ class H264StreamServer:
                 wait_key = True
                 self.waiting_key = True
                 pending = None
+                self.request_keyframe("erro decode")
                 continue
             bgr = self._rotate(np.ascontiguousarray(bgr))
             bgr = self._fit(bgr)
@@ -206,6 +209,30 @@ class H264StreamServer:
             self.decoded += 1
             h, w = bgr.shape[:2]
             self.state.mark_h264(w, h)
+
+    def _write_key_request(self):
+        w = self._active_writer
+        if w is not None:
+            try:
+                w.write(b"K")
+            except Exception:
+                pass
+
+    def request_keyframe(self, reason: str = ""):
+        """Pede ao app um keyframe novo (byte 'K' no TCP reverso), com rate-limit."""
+        now = time.monotonic()
+        if now - self._last_key_req_t < 0.05:
+            return
+        self._last_key_req_t = now
+        self.key_requests += 1
+        loop = self._loop
+        if loop is not None and not loop.is_closed():
+            try:
+                loop.call_soon_threadsafe(self._write_key_request)
+            except RuntimeError:
+                pass
+        if reason:
+            print(f"[h264] keyframe solicitado ({reason})", flush=True)
 
     async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
         peer = writer.get_extra_info("peername")
@@ -244,6 +271,7 @@ class H264StreamServer:
                     except queue.Full:
                         pass
                     print(f"[h264] auth ok de {peer} (sessao {my_session})", flush=True)
+                    self.request_keyframe("nova sessao")
                     continue
                 if not authorized:
                     continue
@@ -276,8 +304,9 @@ class H264StreamServer:
                     try:
                         self._frames_q.put_nowait((my_session, flags, payload, ts_us))
                     except queue.Full:
-                        # Nunca descartar um P-frame solto: limpa a fila, manda reset e
-                        # mantem so o frame atual se for keyframe (senao descarta ate o key).
+                        # Fila cheia: descarta o backlog (evita delay acumulado),
+                        # reseta o decoder, pede keyframe novo ao celular e mantem
+                        # so o frame atual se ele ja for keyframe.
                         n = 0
                         while True:
                             try:
@@ -286,6 +315,7 @@ class H264StreamServer:
                             except queue.Empty:
                                 break
                         self.dropped += n + 1
+                        self.request_keyframe("fila cheia")
                         try:
                             self._frames_q.put_nowait((my_session, FLAG_RESET, None, ts_us))
                         except queue.Full:
@@ -325,9 +355,12 @@ class H264StreamServer:
             "h264_waiting_key": self.waiting_key,
             "h264_last_error": self.last_error,
             "h264_rotation": self._rotation,
+            "h264_queue": self._frames_q.qsize(),
+            "h264_key_requests": self.key_requests,
         }
 
     async def start(self, host: str, port: int):
+        self._loop = asyncio.get_running_loop()
         self.server = await asyncio.start_server(self._handle, host, port)
         print(f"[h264] TCP em {host}:{port} (H.264 hardware do celular -> PyAV -> SharedMemory)", flush=True)
 
