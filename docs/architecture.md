@@ -83,6 +83,15 @@ Posições em metros, sistema SteamVR: **Y para cima, -Z para frente, X para a d
 - App de celular para a câmera com **pareamento por QR Code**: o app do PC mostra o QR; o celular escaneia, descobre IP/porta e vincula a câmera automaticamente.
 - Por enquanto: CLI/scripts manuais; não investir em UI antes da Fase 1-2 funcionar.
 
+## Implementado além do MVP inicial (16/12/2026)
+
+- **pc-daemon**: bridge OpenTrack UDP (`opentrack.rs`, 48 bytes, 100 Hz) envia rotacao do HMD (quaternion→YPR) e posicao da visao em delta XYZ para o VRto3D (`use_open_track: true`, porta 4242). Env: `SWVR_OPENTRACK=0`, `SWVR_OPENTRACK_POS=0`, `SWVR_OPENTRACK_BASE_Y=1.6`.
+- **switch-app/sensor-daemon-sysmodule**: sysmodule Atmosphère (Title ID `4200000000007E10`, `exefs.nsp` + `toolbox.json` em `dist/atmosphere/contents/...`) para rodar em background junto com o Artemis-Switch; compilado com devkitPro local.
+- **phone-camera**: servidor HTTPS+aiohttp no PC (`phone-camera/server.py`) com QR Code de pareamento, dashboard e app de camera no navegador do celular; frames JPEG via WebSocket → SharedFrame `swvr_frame_phone`; `tracker_pipeline.py --frame-shm swvr_frame_phone` consome direto.
+- **VMT Linux**: `tools/linux/build_vmt_linux.sh` baixa/patcheia/compila o VMT v0.15 como `.so` (`~/.local/share/swvr/vmt-linux/vmt/bin/linux64/driver_vmt.so`) e registra via `vrpathreg.sh` quando o SteamVR existir.
+- **VRto3D**: release V5.1.0 baixada/extraida em `~/.local/share/swvr/vrto3d/vrto3d-linux64/`; falta SteamVR instalado (requer login Steam no cliente).
+- **Flags:** `SWVR_OPENTRACK*` no daemon; `--frame-shm` no tracker_pipeline; `SWVR_VMT_ADDR`; portas 29750 (Switch), 29740 (visao), 39570 (VMT), 4242 (OpenTrack).
+
 ## Furos conhecidos e plano de ataque
 
 1. **Driver de HMD + vídeo SBS:** a spec não define quem cria o HMD virtual no SteamVR nem como o SBS chega ao Switch. Caminhos: driver OpenVR Linux custom + stream SBS (Artemis-Switch/Moonlight ou pipe próprio) ou usar S25+ALVR/PhoneVR só para validar a fusão antes. Ver `docs/` conforme pesquisa evoluir.

@@ -16,19 +16,24 @@ Foco inicial: jogos **parados/sentados** (VRChat, Job Simulator) com locomoção
 
 ## Status
 
-Em desenvolvimento — Fase 0 (estrutura/docs) e Fase 1 (Vision Engine + daemon Rust) em andamento. Especificação completa em [`docs/SWITCH_VR_FULLBODY_MASTER_SPEC.md`](docs/SWITCH_VR_FULLBODY_MASTER_SPEC.md) e decisões/arquitetura em [`docs/architecture.md`](docs/architecture.md).
+- **Fase 0** (estrutura/docs) e **Fase 1** (daemon Rust, vision-engine Python, sensor-daemon Switch NRO + sysmodule Atmosphère) implementadas e testadas onde possível.
+- **Fases 2–4**: bridge OpenTrack UDP 4242 para o VRto3D, script do VMT Linux (`tools/linux/build_vmt_linux.sh`), sysmodule para rodar junto do Artemis-Switch, pesquisa e configs do caminho SteamVR+VRto3D+Sunshine+Artemis em [`docs/`](docs/).
+- **Fase 5 (v1)**: `phone-camera/` — app de câmera no navegador do celular com **pareamento por QR Code**, HTTPS self-signed e envio JPEG via WebSocket direto para a SharedMemory do vision-engine.
+
+Especificação completa em [`docs/SWITCH_VR_FULLBODY_MASTER_SPEC.md`](docs/SWITCH_VR_FULLBODY_MASTER_SPEC.md), decisões/arquitetura em [`docs/architecture.md`](docs/architecture.md) e pesquisa em [`docs/research-notes.md`](docs/research-notes.md).
 
 ## Estrutura
 
 ```text
 switch-vr-horizon/
-├── docs/
-│   ├── architecture.md
-│   └── SWITCH_VR_FULLBODY_MASTER_SPEC.md
-├── switch-app/sensor-daemon/   # Homebrew Horizon OS (C/libnx) — leitura dos IMUs + UDP
-├── pc-daemon/                  # Rust: protocolo, filtros, fusão, OSC VMT
+├── docs/                       # arquitetura, spec mestre, pesquisa
+├── switch-app/
+│   ├── sensor-daemon/          # .nro libnx (hbmenu) — IMUs + UDP 200Hz
+│   └── sensor-daemon-sysmodule/# sysmodule Atmosphère (roda junto com Artemis)
+├── pc-daemon/                  # Rust: protocolo, filtros, fusão, OSC VMT, OpenTrack
 ├── vision-engine/              # Python: captura + MediaPipe Pose/Hands + UDP JSON
-└── tools/                      # simulador Switch, inspetor UDP, debug 3D
+├── phone-camera/               # câmera do celular via navegador + QR Code (HTTPS/WSS)
+└── tools/                      # simulador Switch, inspetor UDP, debug 3D, VMT Linux
 ```
 
 ## Requisitos (Linux)

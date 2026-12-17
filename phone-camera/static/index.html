@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SwitchVR-Horizon — Câmera do celular</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100vh; font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+    background: radial-gradient(circle at 20% 0%, #1b2a4a 0%, #0b1020 55%, #070a14 100%);
+    color: #e8edf7; display: flex; align-items: center; justify-content: center; padding: 24px;
+  }
+  .card {
+    width: min(920px, 100%); background: rgba(20, 28, 48, .78); border: 1px solid #2a3a5f;
+    border-radius: 20px; padding: 28px; box-shadow: 0 20px 60px rgba(0,0,0,.45);
+    display: grid; grid-template-columns: 280px 1fr; gap: 28px; backdrop-filter: blur(8px);
+  }
+  @media (max-width: 760px) { .card { grid-template-columns: 1fr; } }
+  h1 { margin: 0 0 4px; font-size: 1.5rem; }
+  .sub { color: #8fa3c7; margin: 0 0 20px; font-size: .95rem; }
+  .qr { background: #fff; padding: 12px; border-radius: 16px; width: 100%; aspect-ratio: 1; display: block; }
+  .qr-wrap p { margin: 12px 0 0; font-size: .8rem; color: #8fa3c7; text-align: center; }
+  .url-box {
+    background: #0c1326; border: 1px solid #2a3a5f; border-radius: 10px; padding: 12px 14px;
+    font-family: ui-monospace, monospace; font-size: .85rem; word-break: break-all; color: #9fd4ff;
+  }
+  .badge {
+    display: inline-flex; align-items: center; gap: 8px; padding: 6px 12px; border-radius: 999px;
+    font-size: .85rem; font-weight: 600; background: #2a1620; color: #ff8a9a; border: 1px solid #5a2432;
+  }
+  .badge.on { background: #10261c; color: #6ff0a8; border-color: #245a3c; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; box-shadow: 0 0 10px currentColor; }
+  .stats { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px; margin-top: 16px; }
+  .stat { background: #0c1326; border: 1px solid #2a3a5f; border-radius: 12px; padding: 12px 14px; }
+  .stat .k { font-size: .72rem; text-transform: uppercase; letter-spacing: .06em; color: #7d92b8; }
+  .stat .v { font-size: 1.25rem; font-weight: 700; margin-top: 4px; font-variant-numeric: tabular-nums; }
+  .hint { margin-top: 18px; font-size: .85rem; color: #8fa3c7; line-height: 1.5; }
+  .hint b { color: #cfe0ff; }
+  .passo { display: flex; gap: 10px; margin: 8px 0; }
+  .num { flex: none; width: 22px; height: 22px; border-radius: 50%; background: #1f3a6e; color: #b8d4ff;
+    display: grid; place-items: center; font-size: .75rem; font-weight: 700; }
+</style>
+</head>
+<body>
+<div class="card">
+  <div class="qr-wrap">
+    <img class="qr" src="/qr.png" alt="QR Code de pareamento">
+    <p>Aponte a câmera do celular para este QR</p>
+  </div>
+  <div>
+    <h1>SwitchVR-Horizon · Câmera</h1>
+    <p class="sub">Pareie o celular para enviar vídeo da câmera ao PC.</p>
+    <div id="badge" class="badge"><span class="dot"></span><span id="badge-txt">Aguardando celular…</span></div>
+    <div class="stats">
+      <div class="stat"><div class="k">URL de pareamento</div><div class="url-box" id="url" style="margin-top:6px">—</div></div>
+      <div class="stat"><div class="k">SharedMemory</div><div class="v" id="shm" style="font-size:.95rem;word-break:break-all">—</div></div>
+      <div class="stat"><div class="k">Frames recebidos</div><div class="v" id="frames">0</div></div>
+      <div class="stat"><div class="k">FPS</div><div class="v" id="fps">0.0</div></div>
+      <div class="stat"><div class="k">Resolução</div><div class="v" id="res">—</div></div>
+      <div class="stat"><div class="k">Último frame</div><div class="v" id="age">—</div></div>
+    </div>
+    <div class="hint">
+      <div class="passo"><span class="num">1</span><span>Escaneie o QR com a câmera do celular e abra o link.</span></div>
+      <div class="passo"><span class="num">2</span><span>No aviso de certificado, toque em <b>Avançado → Continuar</b> (certificado local).</span></div>
+      <div class="passo"><span class="num">3</span><span>Toque em <b>Ligar envio</b> e permita o acesso à câmera.</span></div>
+    </div>
+  </div>
+</div>
+<script>
+const $ = id => document.getElementById(id);
+async function tick() {
+  try {
+    const r = await fetch('/api/status', {cache: 'no-store'});
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const s = await r.json();
+    $('url').textContent = s.url;
+    $('shm').textContent = s.shm;
+    $('frames').textContent = s.frames;
+    $('fps').textContent = Number(s.fps || 0).toFixed(1);
+    $('res').textContent = s.width && s.height ? `${s.width}×${s.height}` : '—';
+    const age = s.last_frame_age_s;
+    $('age').textContent = age == null ? '—' : (age < 1 ? `${Math.round(age * 1000)} ms` : `${age.toFixed(1)} s`);
+    const on = s.connected && age != null && age < 2;
+    $('badge').className = 'badge' + (on ? ' on' : '');
+    $('badge-txt').textContent = s.connected
+      ? (on ? `Celular conectado (${s.clients})` : 'Celular conectado, sem frames')
+      : 'Aguardando celular…';
+  } catch (e) {
+    $('badge').className = 'badge';
+    $('badge-txt').textContent = 'Sem comunicação com o servidor';
+  }
+}
+tick();
+setInterval(tick, 1000);
+</script>
+</body>
+</html>

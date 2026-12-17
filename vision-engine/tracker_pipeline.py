@@ -12,12 +12,13 @@ import json
 import multiprocessing as mp
 import queue
 import socket
+import struct
 import sys
 import time
 from pathlib import Path
 
 from calibration import Calibration
-from camera_ingest import LatestFrameCapture, PoseSlot
+from camera_ingest import HEADER_FMT, LatestFrameCapture, PoseSlot, SharedFrame
 from filters import OneEuroFilter, OneEuroVec3
 from hand_roi_worker import hand_worker_process
 from pose_worker import BODY_JOINTS, pose_worker_process
@@ -38,6 +39,8 @@ def _drain_latest(q, latest):
 def main() -> int:
     ap = argparse.ArgumentParser(description="Pipeline MediaPipe Pose+Hands -> UDP JSON")
     ap.add_argument("--source", default="0", help="indice webcam, URL RTSP/MJPEG ou arquivo de video")
+    ap.add_argument("--frame-shm", default="",
+                    help="usa uma SharedFrame existente (ex.: swvr_frame_phone do phone-camera) em vez de abrir camera")
     ap.add_argument("--width", type=int, default=1920)
     ap.add_argument("--height", type=int, default=1080)
     ap.add_argument("--model-pose", default="models/pose_landmarker_full.task")
@@ -68,11 +71,21 @@ def main() -> int:
 
     ctx = mp.get_context("spawn")
     tag = f"{time.time_ns()}"
-    frame_name = f"swvr_frame_{tag}"
+    capture = None
+    attached_frame = None
+    if args.frame_shm:
+        frame_name = args.frame_shm
+        try:
+            attached_frame = SharedFrame(name=frame_name, create=False)
+        except FileNotFoundError:
+            print(f"[erro] SharedFrame '{frame_name}' nao existe. Suba o phone-camera/server.py antes.",
+                  file=sys.stderr)
+            return 1
+    else:
+        frame_name = f"swvr_frame_{tag}"
+        capture = LatestFrameCapture(args.source, args.width, args.height, shared_name=frame_name)
+        capture.start()
     slot_name = f"swvr_pose_{tag}"
-
-    capture = LatestFrameCapture(args.source, args.width, args.height, shared_name=frame_name)
-    capture.start()
     pose_slot = PoseSlot(name=slot_name, create=True)
 
     pose_q = ctx.Queue(maxsize=args.max_queue)
@@ -137,7 +150,29 @@ def main() -> int:
             }
         return {"detected": False, "confidence": 0.0, "wrist": list(wrist), "curl": [0.0] * 5}
 
-    print(f"[pipeline] source={args.source} shm={frame_name} udp={args.host}:{args.port} "
+    attached_last_fid = 0
+    attached_last_t = time.monotonic()
+    attached_fps = 0.0
+
+    def current_cap_fps() -> float:
+        nonlocal attached_last_fid, attached_last_t, attached_fps
+        if capture is not None:
+            return capture.fps
+        if attached_frame is not None:
+            try:
+                _w, _h, fid, _ts = struct.unpack_from(HEADER_FMT, attached_frame.shm.buf, 0)
+                now_t = time.monotonic()
+                dt = now_t - attached_last_t
+                if dt >= 1.0:
+                    attached_fps = (fid - attached_last_fid) / dt
+                    attached_last_fid = fid
+                    attached_last_t = now_t
+            except Exception:
+                pass
+        return attached_fps
+
+    print(f"[pipeline] source={frame_name if args.frame_shm else args.source} "
+          f"mode={'shm:' + args.frame_shm if args.frame_shm else 'camera'} udp={args.host}:{args.port} "
           f"hands={'off' if args.no_hands else 'on'} calib_hip={calib.hip_height:.2f} "
           "(Ctrl+C para sair)")
 
@@ -230,7 +265,7 @@ def main() -> int:
                 drops = stats_pose[1] + stats_hands["left"][1] + stats_hands["right"][1]
                 print(f"[pipeline] pose_fps={pfps:.1f} infer_ms={ams:.1f} hands_det={hpct:.0f}% "
                       f"sent={frames_sent} (+{win['sent']}/{dt:.0f}s) drops={drops} "
-                      f"cap_fps={capture.fps:.1f}")
+                      f"cap_fps={current_cap_fps():.1f}")
                 win = {"pose": 0, "sent": 0, "infer": 0.0, "infer_n": 0,
                        "hand_seen": [0, 0], "hand_det": [0, 0], "drops": 0}
                 last_stats = now
@@ -245,7 +280,10 @@ def main() -> int:
                 p.join(timeout=2)
             except Exception:
                 pass
-        capture.close(unlink=True)
+        if capture is not None:
+            capture.close(unlink=True)
+        if attached_frame is not None:
+            attached_frame.close(unlink=False)
         pose_slot.close(unlink=True)
         for q in [pose_q, *hand_queues.values()]:
             try:

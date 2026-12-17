@@ -1,0 +1,261 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>SwitchVR — Câmera do celular</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    font-family: system-ui, -apple-system, "Segoe UI", sans-serif; background: #070a14; color: #e8edf7;
+    display: flex; flex-direction: column; overflow: hidden;
+  }
+  header { padding: 14px 16px 8px; display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+  header h1 { font-size: 1.05rem; margin: 0; }
+  .pill { font-size: .78rem; padding: 5px 10px; border-radius: 999px; background: #2a1620; color: #ff8a9a; border: 1px solid #5a2432; white-space: nowrap; }
+  .pill.on { background: #10261c; color: #6ff0a8; border-color: #245a3c; }
+  .stage { position: relative; flex: 1; min-height: 0; background: #000; margin: 8px 12px; border-radius: 16px; overflow: hidden; border: 1px solid #22304f; }
+  video { width: 100%; height: 100%; object-fit: contain; display: block; background: #000; }
+  #err {
+    position: absolute; left: 10px; right: 10px; bottom: 10px; background: rgba(90, 20, 32, .92);
+    border: 1px solid #b04a5c; color: #ffd7de; padding: 10px 12px; border-radius: 10px; font-size: .85rem; line-height: 1.4;
+    display: none;
+  }
+  #err.show { display: block; }
+  .stats { display: flex; gap: 8px; padding: 0 12px 8px; }
+  .stat { flex: 1; background: #0d1529; border: 1px solid #22304f; border-radius: 12px; padding: 8px 10px; text-align: center; }
+  .stat .k { font-size: .68rem; text-transform: uppercase; letter-spacing: .05em; color: #7d92b8; }
+  .stat .v { font-size: 1.05rem; font-weight: 700; font-variant-numeric: tabular-nums; margin-top: 2px; }
+  .controls { padding: 4px 12px calc(14px + env(safe-area-inset-bottom)); }
+  button {
+    width: 100%; padding: 18px; border: 0; border-radius: 16px; font-size: 1.15rem; font-weight: 700;
+    background: linear-gradient(135deg, #2f7bff, #1b55c9); color: #fff; cursor: pointer;
+    box-shadow: 0 8px 24px rgba(47, 123, 255, .35);
+  }
+  button.stop { background: linear-gradient(135deg, #e0455c, #a8243a); box-shadow: 0 8px 24px rgba(224, 69, 92, .35); }
+  button:disabled { opacity: .55; cursor: default; }
+</style>
+</head>
+<body>
+<header>
+  <h1>SwitchVR · Câmera</h1>
+  <span id="pill" class="pill">Desligado</span>
+</header>
+<div class="stage">
+  <video id="video" playsinline muted autoplay></video>
+  <div id="err"></div>
+</div>
+<div class="stats">
+  <div class="stat"><div class="k">Envio</div><div class="v" id="fps">0.0 fps</div></div>
+  <div class="stat"><div class="k">Frames</div><div class="v" id="sent">0</div></div>
+  <div class="stat"><div class="k">Resolução</div><div class="v" id="res">—</div></div>
+</div>
+<div class="controls">
+  <button id="toggle">Ligar envio</button>
+</div>
+<canvas id="canvas" width="1920" height="1080" style="display:none"></canvas>
+<script>
+(() => {
+  'use strict';
+  const params = new URLSearchParams(location.search);
+  const token = params.get('t') || '';
+  const $ = id => document.getElementById(id);
+  const video = $('video'), errBox = $('err'), btn = $('toggle'), pill = $('pill');
+  const canvas = $('canvas');
+  const W = 1920, H = 1080, QUALITY = 0.75, INTERVAL_MS = 55, MAX_BUFFERED = 1024 * 1024;
+
+  let running = false, stream = null, track = null, capture = null;
+  let ws = null, wsOpen = false, reconnectTimer = null;
+  let framesSent = 0, winStart = performance.now(), winSent = 0;
+
+  function showErr(msg) { errBox.textContent = msg; errBox.classList.add('show'); }
+  function clearErr() { errBox.classList.remove('show'); }
+  function setPill(on, text) {
+    pill.className = 'pill' + (on ? ' on' : '');
+    pill.textContent = text;
+  }
+
+  function wsUrl() {
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    return `${proto}//${location.host}/ws?t=${encodeURIComponent(token)}`;
+  }
+
+  function connect() {
+    if (!running) return;
+    clearTimeout(reconnectTimer);
+    try {
+      ws = new WebSocket(wsUrl());
+      ws.binaryType = 'arraybuffer';
+    } catch (e) {
+      showErr('Não foi possível abrir a conexão: ' + e.message);
+      scheduleReconnect();
+      return;
+    }
+    ws.onopen = () => {
+      wsOpen = true;
+      setPill(true, 'Conectado');
+      clearErr();
+    };
+    ws.onclose = (ev) => {
+      wsOpen = false;
+      ws = null;
+      if (running) {
+        setPill(false, 'Reconectando…');
+        if (ev.code === 1008 || ev.code === 4403) {
+          showErr('Token inválido. Escaneie o QR Code de novo no PC.');
+          stop().catch(() => {});
+        } else {
+          scheduleReconnect();
+        }
+      }
+    };
+    ws.onerror = () => {
+      if (running) showErr('Conexão com o PC caiu. Tentando reconectar…');
+    };
+  }
+
+  function scheduleReconnect() {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = setTimeout(connect, 2000);
+  }
+
+  async function grabJpeg() {
+    let bitmap = null;
+    if (capture) {
+      try { bitmap = await capture.grabFrame(); } catch (e) { bitmap = null; }
+    }
+    const ctx = canvas.getContext('2d', { alpha: false });
+    if (bitmap) {
+      ctx.drawImage(bitmap, 0, 0, W, H);
+      if (bitmap.close) bitmap.close();
+    } else {
+      ctx.drawImage(video, 0, 0, W, H);
+    }
+    const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', QUALITY));
+    if (!blob) throw new Error('falha ao gerar JPEG');
+    return blob.arrayBuffer();
+  }
+
+  async function sendLoop() {
+    while (running) {
+      const t0 = performance.now();
+      try {
+        if (wsOpen && ws && ws.bufferedAmount < MAX_BUFFERED) {
+          const buf = await grabJpeg();
+          if (wsOpen && ws && ws.bufferedAmount < MAX_BUFFERED) {
+            ws.send(buf);
+            framesSent++;
+            winSent++;
+            $('sent').textContent = framesSent;
+          }
+        } else if (ws && ws.bufferedAmount >= MAX_BUFFERED) {
+          // pula o frame para não acumular buffer na rede Wi-Fi
+        }
+        const now = performance.now();
+        if (now - winStart >= 1000) {
+          const fps = winSent * 1000 / (now - winStart);
+          $('fps').textContent = fps.toFixed(1) + ' fps';
+          winSent = 0;
+          winStart = now;
+        }
+      } catch (e) {
+        showErr('Erro ao capturar/enviar frame: ' + (e && e.message ? e.message : e));
+      }
+      const wait = Math.max(0, INTERVAL_MS - (performance.now() - t0));
+      await new Promise(r => setTimeout(r, wait));
+    }
+  }
+
+  async function start() {
+    clearErr();
+    if (!window.isSecureContext) {
+      showErr('A página precisa abrir em HTTPS para acessar a câmera. Use o link do QR Code.');
+      return;
+    }
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      showErr('Este navegador não suporta acesso à câmera (getUserMedia). Use Chrome ou outro navegador atualizado.');
+      return;
+    }
+    if (!token) {
+      showErr('Token ausente na URL. Escaneie o QR Code do PC novamente.');
+      return;
+    }
+    btn.disabled = true;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } },
+        audio: false
+      });
+    } catch (e) {
+      btn.disabled = false;
+      const name = e && e.name ? e.name : '';
+      if (name === 'NotAllowedError' || name === 'SecurityError') {
+        showErr('Permissão de câmera negada. Libere o acesso à câmera nas configurações do navegador e tente de novo.');
+      } else if (name === 'NotFoundError' || name === 'OverconstrainedError') {
+        showErr('Nenhuma câmera disponível neste aparelho.');
+      } else if (name === 'NotReadableError') {
+        showErr('A câmera está em uso por outro app. Feche o outro app e tente de novo.');
+      } else {
+        showErr('Não foi possível abrir a câmera: ' + (e && e.message ? e.message : e));
+      }
+      return;
+    }
+    video.srcObject = stream;
+    try { await video.play(); } catch (e) {}
+    track = stream.getVideoTracks()[0];
+    try { capture = (typeof ImageCapture !== 'undefined' && track) ? new ImageCapture(track) : null; } catch (e) { capture = null; }
+    const settings = track ? track.getSettings() : {};
+    $('res').textContent = settings.width && settings.height ? `${settings.width}×${settings.height}` : `${W}×${H}`;
+    running = true;
+    framesSent = 0; winSent = 0; winStart = performance.now();
+    $('sent').textContent = '0';
+    $('fps').textContent = '0.0 fps';
+    btn.textContent = 'Parar envio';
+    btn.classList.add('stop');
+    btn.disabled = false;
+    setPill(false, 'Conectando…');
+    connect();
+    sendLoop();
+  }
+
+  async function stop() {
+    running = false;
+    wsOpen = false;
+    clearTimeout(reconnectTimer);
+    if (ws) {
+      try { ws.onclose = null; ws.close(); } catch (e) {}
+      ws = null;
+    }
+    if (stream) {
+      stream.getTracks().forEach(t => { try { t.stop(); } catch (e) {} });
+      stream = null;
+    }
+    video.srcObject = null;
+    track = null; capture = null;
+    btn.textContent = 'Ligar envio';
+    btn.classList.remove('stop');
+    btn.disabled = false;
+    setPill(false, 'Desligado');
+    $('fps').textContent = '0.0 fps';
+    $('res').textContent = '—';
+  }
+
+  btn.addEventListener('click', () => {
+    if (running) stop(); else start();
+  });
+  window.addEventListener('beforeunload', () => { running = false; if (ws) try { ws.close(); } catch (e) {} });
+
+  if (!window.isSecureContext) {
+    showErr('Atenção: esta página não está em HTTPS; o navegador vai bloquear a câmera.');
+  } else if (!token) {
+    showErr('Token ausente na URL. Escaneie o QR Code do PC.');
+  }
+  if (typeof ImageCapture === 'undefined') {
+    // fallback: captura direto do elemento <video>
+  }
+})();
+</script>
+</body>
+</html>
