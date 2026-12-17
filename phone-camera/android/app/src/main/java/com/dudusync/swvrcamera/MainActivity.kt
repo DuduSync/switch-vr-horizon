@@ -24,6 +24,8 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -170,6 +172,8 @@ private fun CameraApp() {
     var encoderInfo by remember { mutableStateOf("1280x720") }
     var selectedFps by remember { mutableIntStateOf(60) }
     var actualFps by remember { mutableIntStateOf(0) }
+    var cameraOptions by remember { mutableStateOf<List<CameraOption>>(emptyList()) }
+    var selectedCameraId by remember { mutableStateOf<String?>(null) }
     var cameraError by remember { mutableStateOf<String?>(null) }
     var previewRotation by remember { mutableIntStateOf(90) }
 
@@ -210,7 +214,20 @@ private fun CameraApp() {
         connStatus = null
     }
 
-    fun startStreaming(t: PairTarget) {
+    LaunchedEffect(hasPermission) {
+        if (hasPermission && cameraOptions.isEmpty()) {
+            val opts = listCameras(context)
+            cameraOptions = opts
+            if (selectedCameraId == null) {
+                // Default: camera traseira principal ("Wide"), senao a primeira traseira
+                selectedCameraId = opts.firstOrNull { it.facingBack && it.label.startsWith("Wide") }?.id
+                    ?: opts.firstOrNull { it.facingBack }?.id
+                    ?: opts.firstOrNull()?.id
+            }
+        }
+    }
+
+    fun startStreaming(t: PairTarget, camId: String? = selectedCameraId) {
         stopStreaming()
         cameraError = null
         connStatus = "Conectando…"
@@ -241,6 +258,7 @@ private fun CameraApp() {
             width = STREAM_WIDTH,
             height = STREAM_HEIGHT,
             targetFps = selectedFps,
+            requestedCameraId = camId,
             onEncodedFrame = { data, flags, tsUs -> streamer.enqueueFrame(data, flags, tsUs) },
             onConfigured = { cfg ->
                 mainHandler.post {
@@ -432,6 +450,39 @@ private fun CameraApp() {
                     }
                 }
                 Spacer(Modifier.height(10.dp))
+
+                if (cameraOptions.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 8.dp)
+                            .horizontalScroll(rememberScrollState()),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text("Câmera:", color = TextMuted, fontSize = 12.sp)
+                        cameraOptions.forEach { opt ->
+                            val selected = selectedCameraId == opt.id
+                            OutlinedButton(
+                                onClick = {
+                                    if (selectedCameraId != opt.id) {
+                                        selectedCameraId = opt.id
+                                        if (streaming) startStreaming(currentTarget, opt.id)
+                                    }
+                                },
+                                modifier = Modifier.height(36.dp),
+                                shape = RoundedCornerShape(10.dp),
+                                colors = ButtonDefaults.outlinedButtonColors(
+                                    containerColor = if (selected) Accent else Color.Transparent,
+                                    contentColor = if (selected) Color.White else TextMain,
+                                ),
+                            ) {
+                                Text(opt.label, fontSize = 13.sp,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal)
+                            }
+                        }
+                    }
+                }
 
                 Row(
                     modifier = Modifier

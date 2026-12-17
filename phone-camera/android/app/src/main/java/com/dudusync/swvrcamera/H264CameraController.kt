@@ -18,7 +18,19 @@ import android.view.Surface
 import java.util.concurrent.Executors
 
 /**
- * Camera2 (traseira) + Surface do encoder H.264 + preview opcional (TextureView) na mesma sessao.
+ * Opcao de camera para o seletor da UI (id interno + rotulo amigavel por FOV).
+ */
+data class CameraOption(
+    val id: String,
+    val label: String,
+    val facingBack: Boolean,
+    val fovDeg: Double,
+    val focalMm: Double,
+)
+
+/**
+ * Camera2 (selecionavel: wide/ultra-wide/telefoto/frontal) + Surface do encoder H.264 +
+ * preview opcional (TextureView) na mesma sessao.
  * Baseado em vorlie/Android-Webcam-Bridge (MIT, camera/CameraController.kt).
  */
 class H264CameraController(
@@ -26,6 +38,7 @@ class H264CameraController(
     val width: Int = 1280,
     val height: Int = 720,
     val targetFps: Int = 60,
+    private val requestedCameraId: String? = null,
     private val onEncodedFrame: (data: ByteArray, flags: Int, timestampUs: Long) -> Unit,
     private val onConfigured: (H264Streamer.VideoConfig) -> Unit,
     private val onError: (String) -> Unit,
@@ -101,7 +114,8 @@ class H264CameraController(
         thread = t
         handler = Handler(t.looper)
 
-        val rearId = findRearCameraId()
+        val requested = requestedCameraId?.takeIf { it in cameraManager.cameraIdList }
+        val rearId = requested ?: findRearCameraId()
         activeCameraId = rearId
         val chars = cameraManager.getCameraCharacteristics(rearId)
         sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
@@ -148,9 +162,9 @@ class H264CameraController(
     }
 
     private fun bitrateForFps(fps: Int): Int = when {
-        fps >= 100 -> 10_000_000
-        fps >= 50 -> 6_000_000
-        else -> 3_000_000
+        fps >= 100 -> 14_000_000
+        fps >= 50 -> 10_000_000
+        else -> 5_000_000
     }
 
     private fun pickFpsRange(chars: CameraCharacteristics, wanted: Int): Range<Int> {
@@ -294,4 +308,35 @@ class H264CameraController(
     companion object {
         private const val TAG = "SwvrH264Cam"
     }
+}
+
+/** Lista as cameras do aparelho com rotulo por campo de visao (Ultra-wide/Wide/Telefoto/Frontal). */
+fun listCameras(context: Context): List<CameraOption> {
+    val mgr = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+    val out = mutableListOf<CameraOption>()
+    for (id in mgr.cameraIdList) {
+        try {
+            val ch = mgr.getCameraCharacteristics(id)
+            val back = ch.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK
+            val focal = ch.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
+                ?.firstOrNull()?.toDouble() ?: 0.0
+            val size = ch.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
+            val fov = if (focal > 0.0 && size != null) {
+                val diag = Math.hypot(size.width.toDouble(), size.height.toDouble())
+                Math.toDegrees(2.0 * Math.atan(diag / (2.0 * focal)))
+            } else 0.0
+            val kind = when {
+                !back -> "Frontal"
+                fov >= 95.0 -> "Ultra-wide"
+                fov >= 60.0 -> "Wide"
+                fov > 0.0 -> "Telefoto"
+                else -> "Câmera"
+            }
+            val mm = if (focal > 0) " ${Math.round(focal)}mm" else ""
+            out.add(CameraOption(id = id, label = "$kind$mm", facingBack = back, fovDeg = fov, focalMm = focal))
+        } catch (_: Exception) {
+        }
+    }
+    // Traseiras primeiro, da mais aberta (ultra-wide) para a mais fechada; frontais depois.
+    return out.sortedWith(compareBy<CameraOption> { if (it.facingBack) 0 else 1 }.thenByDescending { it.fovDeg })
 }

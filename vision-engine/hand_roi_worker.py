@@ -64,20 +64,72 @@ def compute_hand_roi(wrist_norm, tip_norm, frame_w: int, frame_h: int,
 
 
 def extract_hand_roi(pose_norm, side: str, frame_w: int, frame_h: int,
-                     visibility_min: float = 0.5):
-    """ROI da mao `side` usando landmarks do Pose (punho + indicador)."""
+                     visibility_min: float = 0.25):
+    """ROI da mao `side` usando landmarks do Pose (punho + cotovelo/indicador).
+
+    Da prioridade ao antebraco (cotovelo->punho) porque o ponto do indicador do
+    Pose costuma variar/errar quando a mao inclina; se so houver indicador usa a
+    formula original. Caixa generosa para o HandLandmarker achar a mao mesmo
+    inclinada.
+    """
     if not pose_norm or side not in HAND_ROI_JOINTS:
         return None
     wi, ti = HAND_ROI_JOINTS[side]
-    if len(pose_norm) <= max(wi, ti):
+    ei = 13 if side == "left" else 14
+    need = max(wi, ti, ei)
+    if len(pose_norm) <= need:
         return None
     wrist = pose_norm[wi]
-    tip = pose_norm[ti]
-    if len(wrist) < 4 or len(tip) < 4:
+    if len(wrist) < 4 or float(wrist[3]) < visibility_min:
         return None
-    if float(wrist[3]) < visibility_min or float(tip[3]) < visibility_min:
+    try:
+        wx = float(wrist[0]) * frame_w
+        wy = float(wrist[1]) * frame_h
+    except (TypeError, ValueError):
         return None
-    return compute_hand_roi(wrist[:2], tip[:2], frame_w, frame_h)
+    if not (math.isfinite(wx) and math.isfinite(wy)):
+        return None
+
+    elbow_ok = False
+    ex = ey = 0.0
+    ep = pose_norm[ei]
+    if len(ep) >= 4 and float(ep[3]) >= visibility_min:
+        ex, ey = float(ep[0]) * frame_w, float(ep[1]) * frame_h
+        if math.hypot(wx - ex, wy - ey) >= 8.0:
+            elbow_ok = True
+
+    tip_ok = False
+    tx = ty = 0.0
+    tp = pose_norm[ti]
+    if len(tp) >= 4 and float(tp[3]) >= visibility_min:
+        tx, ty = float(tp[0]) * frame_w, float(tp[1]) * frame_h
+        if math.hypot(tx - wx, ty - wy) >= 2.0:
+            tip_ok = True
+
+    if elbow_ok:
+        # continua a direcao do antebraco alem do punho; caixa cobre mao inteira
+        dx, dy = wx - ex, wy - ey
+        forearm = math.hypot(dx, dy)
+        cx = wx + 0.30 * dx
+        cy = wy + 0.30 * dy
+        side_px = max(1.9 * forearm, 200.0)
+    elif tip_ok:
+        cx = wx + 0.35 * (tx - wx)
+        cy = wy + 0.35 * (ty - wy)
+        side_px = 2.6 * math.hypot(tx - wx, ty - wy)
+    else:
+        return None
+
+    side_px = min(max(side_px, 180.0), 448.0)
+    side_px = min(side_px, float(frame_w), float(frame_h))
+    if side_px < 16:
+        return None
+    side_i = max(1, int(round(side_px)))
+    x1 = int(round(cx - side_i / 2.0))
+    y1 = int(round(cy - side_i / 2.0))
+    x1 = min(max(x1, 0), max(0, frame_w - side_i))
+    y1 = min(max(y1, 0), max(0, frame_h - side_i))
+    return (x1, y1, min(frame_w, x1 + side_i), min(frame_h, y1 + side_i))
 
 
 def _pt(p):
@@ -137,6 +189,7 @@ def _not_detected(side: str, fid: int, ts_us: int, roi, infer_ms: float = 0.0) -
         "detected": False,
         "confidence": 0.0,
         "curl": [0.0] * 5,
+        "points": [],
         "roi": list(roi) if roi is not None else None,
         "infer_ms": float(infer_ms),
     }
@@ -157,8 +210,14 @@ def _run_hand_worker(shared_name: str, pose_slot_name: str, model_path: str,
         base_options=base_opts,
         running_mode=vision.RunningMode.IMAGE,
         num_hands=1,
+        min_hand_detection_confidence=0.15,
+        min_hand_presence_confidence=0.15,
+        min_tracking_confidence=0.15,
     )
     last_fid = 0
+    last_roi = None
+    last_roi_t = 0.0
+    retry_phase = 0
     try:
         with vision.HandLandmarker.create_from_options(options) as landmarker:
             while True:
@@ -175,6 +234,13 @@ def _run_hand_worker(shared_name: str, pose_slot_name: str, model_path: str,
                 w = int(pose.get("width") or 0)
                 h = int(pose.get("height") or 0)
                 roi = extract_hand_roi(pose["pose_norm"], side, w, h)
+                now = time.monotonic()
+                if roi is not None:
+                    last_roi = roi
+                    last_roi_t = now
+                elif last_roi is not None and (now - last_roi_t) < 0.35:
+                    # pose perdeu o punho por um instante: mantem o ultimo ROI
+                    roi = last_roi
                 if roi is None:
                     _bump(stats, 0)
                     _put_latest(out_queue, _not_detected(side, fid, ts_us, None), stats)
@@ -195,38 +261,91 @@ def _run_hand_worker(shared_name: str, pose_slot_name: str, model_path: str,
                     _put_latest(out_queue, _not_detected(side, fid, ts_us, roi), stats)
                     continue
 
-                x1, y1, x2, y2 = roi
-                crop = got[y1:y2, x1:x2]
-                if crop.size == 0:
-                    _bump(stats, 0)
-                    _put_latest(out_queue, _not_detected(side, fid, ts_us, roi), stats)
-                    continue
-                crop256 = cv2.resize(crop, (256, 256), interpolation=cv2.INTER_LINEAR)
-                rgb = cv2.cvtColor(crop256, cv2.COLOR_BGR2RGB)
-                mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
-                t0 = time.perf_counter()
-                result = landmarker.detect(mp_img)
-                infer_ms = (time.perf_counter() - t0) * 1000.0
+                def _infer(r, rot_code=0):
+                    x1, y1, x2, y2 = r
+                    crop = got[y1:y2, x1:x2]
+                    if crop.size == 0:
+                        return None, 0.0
+                    if rot_code == 90:
+                        crop = cv2.rotate(crop, cv2.ROTATE_90_CLOCKWISE)
+                    elif rot_code == 180:
+                        crop = cv2.rotate(crop, cv2.ROTATE_180)
+                    elif rot_code == 270:
+                        crop = cv2.rotate(crop, cv2.ROTATE_90_COUNTERCLOCKWISE)
+                    crop256 = cv2.resize(crop, (256, 256), interpolation=cv2.INTER_LINEAR)
+                    rgb = cv2.cvtColor(crop256, cv2.COLOR_BGR2RGB)
+                    mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+                    t0 = time.perf_counter()
+                    res = landmarker.detect(mp_img)
+                    return res, (time.perf_counter() - t0) * 1000.0
 
-                if result.hand_landmarks:
-                    lm = (result.hand_world_landmarks[0]
-                          if result.hand_world_landmarks else result.hand_landmarks[0])
-                    curl = finger_curls([(p.x, p.y, p.z) for p in lm])
+                result, infer_ms = _infer(roi, 0)
+                used_roi = roi
+                used_rot = 0
+                # Se falhou: tenta ROI 1.4x maior rotacionando (cicla 180/90/270/0 a
+                # cada frame com falha) -- detecta mao inclinada/segurando celular
+                # sem gastar 8 inferencias por frame.
+                if result is None or not result.hand_landmarks:
+                    x1, y1, x2, y2 = roi
+                    cx, cy = (x1 + x2) / 2.0, (y1 + y2) / 2.0
+                    side_e = min(max((x2 - x1) * 1.4, 220.0), 480.0)
+                    nx1 = int(max(0, round(cx - side_e / 2.0)))
+                    ny1 = int(max(0, round(cy - side_e / 2.0)))
+                    nx2 = int(min(w, nx1 + side_e))
+                    ny2 = int(min(h, ny1 + side_e))
+                    nx1 = max(0, nx2 - int(side_e))
+                    ny1 = max(0, ny2 - int(side_e))
+                    if nx2 - nx1 >= 32 and ny2 - ny1 >= 32:
+                        rot_cycle = (180, 90, 270, 0)
+                        rot_code = rot_cycle[retry_phase % len(rot_cycle)]
+                        retry_phase += 1
+                        res2, ms2 = _infer((nx1, ny1, nx2, ny2), rot_code)
+                        infer_ms += ms2
+                        if res2 is not None and res2.hand_landmarks:
+                            result = res2
+                            used_roi = (nx1, ny1, nx2, ny2)
+                            used_rot = rot_code
+                if result is not None and result.hand_landmarks:
+                    last_roi = used_roi
+                    last_roi_t = time.monotonic()
+
+                x1, y1, x2, y2 = used_roi
+
+                if result is not None and result.hand_landmarks:
+                    norm_lm = result.hand_landmarks[0]
+                    world_lm = (result.hand_world_landmarks[0]
+                                if result.hand_world_landmarks else norm_lm)
+                    curl = finger_curls([(p.x, p.y, p.z) for p in world_lm])
+                    points = []
+                    for p in norm_lm[:21]:
+                        px, py = float(p.x), float(p.y)
+                        # desfaz a rotacao aplicada no crop para voltar ao crop original
+                        if used_rot == 90:
+                            px, py = py, 1.0 - px
+                        elif used_rot == 180:
+                            px, py = 1.0 - px, 1.0 - py
+                        elif used_rot == 270:
+                            px, py = 1.0 - py, px
+                        points.append([round(px, 4), round(py, 4)])
                     conf = 0.0
                     if result.handedness and result.handedness[0]:
                         conf = float(result.handedness[0][0].score)
-                    msg = {
-                        "side": side,
-                        "frame_id": fid,
-                        "ts_us": ts_us,
-                        "detected": True,
-                        "confidence": conf,
-                        "curl": curl,
-                        "roi": [x1, y1, x2, y2],
-                        "infer_ms": infer_ms,
-                    }
+                    if conf < 0.25:
+                        msg = _not_detected(side, fid, ts_us, used_roi, infer_ms)
+                    else:
+                        msg = {
+                            "side": side,
+                            "frame_id": fid,
+                            "ts_us": ts_us,
+                            "detected": True,
+                            "confidence": conf,
+                            "curl": curl,
+                            "points": points,
+                            "roi": [x1, y1, x2, y2],
+                            "infer_ms": infer_ms,
+                        }
                 else:
-                    msg = _not_detected(side, fid, ts_us, roi, infer_ms)
+                    msg = _not_detected(side, fid, ts_us, used_roi, infer_ms)
                 _bump(stats, 0)
                 _put_latest(out_queue, msg, stats)
     finally:

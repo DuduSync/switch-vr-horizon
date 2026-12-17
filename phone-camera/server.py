@@ -19,6 +19,7 @@ import socket
 import ssl
 import subprocess
 import sys
+import threading
 import time
 from collections import deque
 from pathlib import Path
@@ -176,6 +177,75 @@ def fit_frame(frame: np.ndarray, max_w: int, max_h: int) -> np.ndarray:
     return cv2.resize(frame, (max(1, int(w * scale)), max(1, int(h * scale))), interpolation=cv2.INTER_AREA)
 
 
+class PreviewHub:
+    """Codifica JPEG da previa (overlay do MediaPipe ou frame cru) numa thread unica
+    (~20 fps) e serve o ultimo JPEG cacheado pros clientes do dashboard, sem
+    bloquear o event loop do H264/WebSocket."""
+
+    def __init__(self, shared: SharedFrame, fps: float = 25.0):
+        self.shared = shared
+        self.interval = 1.0 / max(1.0, fps)
+        self._jpeg: bytes | None = None
+        self._seq = 0
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._overlay: SharedFrame | None = None
+        self._thread = threading.Thread(target=self._loop, name="preview-hub", daemon=True)
+        self._thread.start()
+
+    def _get_overlay(self):
+        if self._overlay is None:
+            try:
+                self._overlay = SharedFrame(name="swvr_frame_overlay", create=False)
+            except FileNotFoundError:
+                self._overlay = None
+        return self._overlay
+
+    def _read_frame(self):
+        ov = self._get_overlay()
+        if ov is not None:
+            try:
+                got = ov.read()
+                if got is not None:
+                    return got[0]
+            except Exception:
+                try:
+                    ov.close(unlink=False)
+                except Exception:
+                    pass
+                self._overlay = None
+        got = self.shared.read()
+        return got[0] if got is not None else None
+
+    def _loop(self):
+        while not self._stop.is_set():
+            t0 = time.monotonic()
+            try:
+                frame = self._read_frame()
+                if frame is not None:
+                    ok, enc = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
+                    if ok:
+                        with self._lock:
+                            self._jpeg = enc.tobytes()
+                            self._seq += 1
+            except Exception:
+                pass
+            dt = time.monotonic() - t0
+            time.sleep(max(0.005, self.interval - dt))
+
+    def snapshot(self):
+        with self._lock:
+            return self._jpeg, self._seq
+
+    def stop(self):
+        self._stop.set()
+        if self._overlay is not None:
+            try:
+                self._overlay.close(unlink=False)
+            except Exception:
+                pass
+
+
 class LandmarkForwarder:
     """Recebe landmarks do app Android (MediaPipe on-device) por UDP, aplica One Euro
     e encaminha o JSON de visao pro pc-daemon (UDP 29740) e pro viewer 3D (29741)."""
@@ -308,7 +378,8 @@ class LandmarkProtocol(asyncio.DatagramProtocol):
         self.forwarder.handle(data)
 
 
-def make_app(args, token: str, ip: str, shared: SharedFrame, state: State) -> web.Application:
+def make_app(args, token: str, ip: str, shared: SharedFrame, state: State,
+             h264_server=None, preview_hub: PreviewHub | None = None) -> web.Application:
     index_html = (BASE_DIR / "static" / "index.html").read_text(encoding="utf-8")
     cam_html = (BASE_DIR / "static" / "cam.html").read_text(encoding="utf-8")
     qr_png = make_qr_png(state.url)
@@ -325,36 +396,16 @@ def make_app(args, token: str, ip: str, shared: SharedFrame, state: State) -> we
         return web.Response(text=cam_html, content_type="text/html", charset="utf-8")
 
     async def handle_status(request: web.Request) -> web.Response:
-        return web.json_response(state.status())
-
-    def _latest_preview_bgr():
-        try:
-            ov = SharedFrame(name="swvr_frame_overlay", create=False)
-        except FileNotFoundError:
-            ov = None
-        try:
-            if ov is not None:
-                got = ov.read()
-                if got is not None:
-                    return got[0]
-            return None
-        finally:
-            if ov is not None:
-                ov.close(unlink=False)
+        st = state.status()
+        if h264_server is not None:
+            st.update(h264_server.status_extra())
+        return web.json_response(st)
 
     async def handle_preview_jpg(request: web.Request) -> web.Response:
-        frame = _latest_preview_bgr()
+        frame, _seq = preview_hub.snapshot()
         if frame is None:
-            got = shared.read()
-            if got is None:
-                return web.Response(status=503, text="sem frame ainda")
-            frame = got[0]
-        ok, enc = await asyncio.get_running_loop().run_in_executor(
-            None, lambda: cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 65])
-        )
-        if not ok:
-            return web.Response(status=500, text="falha ao codificar")
-        return web.Response(body=enc.tobytes(), content_type="image/jpeg",
+            return web.Response(status=503, text="sem frame ainda")
+        return web.Response(body=frame, content_type="image/jpeg",
                             headers={"Cache-Control": "no-store"})
 
     async def handle_preview_mjpg(request: web.Request) -> web.StreamResponse:
@@ -363,23 +414,18 @@ def make_app(args, token: str, ip: str, shared: SharedFrame, state: State) -> we
             "Cache-Control": "no-store",
         })
         await resp.prepare(request)
+        last_seq = -1
         try:
             while True:
-                frame = _latest_preview_bgr()
-                if frame is None:
-                    got = shared.read()
-                    if got is not None:
-                        frame = got[0]
-                if frame is not None:
-                    ok, enc = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 65])
-                    if ok:
-                        data = enc.tobytes()
-                        try:
-                            await resp.write(b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
-                                             + str(len(data)).encode() + b"\r\n\r\n" + data + b"\r\n")
-                        except (ConnectionError, asyncio.CancelledError):
-                            break
-                await asyncio.sleep(1.0 / 15.0)
+                frame, seq = preview_hub.snapshot()
+                if frame is not None and seq != last_seq:
+                    last_seq = seq
+                    try:
+                        await resp.write(b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
+                                         + str(len(frame)).encode() + b"\r\n\r\n" + frame + b"\r\n")
+                    except (ConnectionError, asyncio.CancelledError):
+                        break
+                await asyncio.sleep(0.015)
         except (ConnectionError, asyncio.CancelledError):
             pass
         return resp
@@ -473,7 +519,12 @@ def main() -> None:
     ensure_cert(ip)
     shared = open_shared_frame(args.frame_shm, args.width * args.height * 3)
     state = State(url, shared.name, args.width, args.height)
-    app = make_app(args, token, ip, shared, state)
+    preview_hub = PreviewHub(shared)
+    forwarder = LandmarkForwarder(token, state, args)
+    h264_server = (H264StreamServer(token, shared, state, rotate_default=args.h264_rotation,
+                                    decimate=args.h264_decimate, denoise_pair=args.h264_denoise_pair)
+                   if args.h264_port else None)
+    app = make_app(args, token, ip, shared, state, h264_server=h264_server, preview_hub=preview_hub)
 
     print(f"[server] IP da LAN: {ip}")
     print(f"[server] Pareamento: {url}")
@@ -481,10 +532,6 @@ def main() -> None:
     print(f"[server] Abra o dashboard no PC: https://{ip}:{args.port}/")
     if not args.no_qr_terminal:
         print_qr_terminal(url)
-
-    forwarder = LandmarkForwarder(token, state, args)
-    h264_server = H264StreamServer(token, shared, state, rotate_default=args.h264_rotation,
-                                   decimate=args.h264_decimate, denoise_pair=args.h264_denoise_pair) if args.h264_port else None
 
     async def run_all() -> None:
         loop = asyncio.get_running_loop()
@@ -515,6 +562,7 @@ def main() -> None:
                 udp_transport.close()
             if h264_server is not None:
                 await h264_server.stop()
+            preview_hub.stop()
             forwarder.close()
             await runner.cleanup()
 

@@ -11,6 +11,7 @@ MODELS = {
     "pose_landmarker_lite.task": "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task",
     "pose_landmarker_heavy.task": "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_heavy/float16/1/pose_landmarker_heavy.task",
     "hand_landmarker.task": "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
+    "face_landmarker.task": "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task",
 }
 
 
@@ -32,7 +33,7 @@ def download(name: str, url: str, dest_dir: Path) -> Path:
 def main() -> int:
     default_dir = Path(__file__).resolve().parent.parent / "models"
     target_dir = Path(sys.argv[1]) if len(sys.argv) > 1 else default_dir
-    wanted = sys.argv[2:] or ["pose_landmarker_full.task", "hand_landmarker.task"]
+    wanted = sys.argv[2:] or ["pose_landmarker_full.task", "pose_landmarker_lite.task", "hand_landmarker.task", "face_landmarker.task"]
     for name in wanted:
         if name not in MODELS:
             print(f"[erro] modelo desconhecido: {name} (opcoes: {', '.join(MODELS)})")

@@ -119,9 +119,20 @@ class H264Streamer(
                     return
                 }
             }
-            while (queue.size >= 2) {
-                queue.removeFirst()
+            if (queue.size >= 2) {
+                // Nunca descartar um P-frame solto (quebra a cadeia de referencia e
+                // causa "derretida" ate o proximo keyframe). Limpa a fila, pede um
+                // keyframe novo e volta a esperar por ele.
+                queue.clear()
                 dropped++
+                awaitingKeyframe = true
+                onNeedKeyframe()
+                if (isKey) {
+                    awaitingKeyframe = false
+                } else if (!isConfigOnly) {
+                    dropped++
+                    return
+                }
             }
             queue.addLast(Frame(data, flags, timestampUs))
             lock.notifyAll()

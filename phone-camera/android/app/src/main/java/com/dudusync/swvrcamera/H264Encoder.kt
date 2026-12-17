@@ -60,19 +60,33 @@ class H264Encoder(
     }
 
     private fun tryConfigureWithProfile(baseFormat: MediaFormat): MediaCodec {
-        try {
-            val mc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-            val withProfile = MediaFormat(baseFormat).apply {
-                setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline)
+        // High profile comprime bem melhor (menos blocos/borrado) que Baseline; cai
+        // para Main/Baseline se o encoder da fabricante recusar.
+        val profiles = listOf(
+            MediaCodecInfo.CodecProfileLevel.AVCProfileHigh,
+            MediaCodecInfo.CodecProfileLevel.AVCProfileMain,
+            MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline,
+        )
+        for (profile in profiles) {
+            try {
+                val mc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                val fmt = MediaFormat(baseFormat).apply {
+                    setInteger(MediaFormat.KEY_PROFILE, profile)
+                    try {
+                        setInteger(MediaFormat.KEY_LEVEL, MediaCodecInfo.CodecProfileLevel.AVCLevel42)
+                    } catch (_: Exception) {
+                    }
+                }
+                mc.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                Log.i(TAG, "MediaCodec AVC profile=$profile level=42 bitrate=${baseFormat.getInteger(MediaFormat.KEY_BIT_RATE)} fps=${baseFormat.getInteger(MediaFormat.KEY_FRAME_RATE)}")
+                return mc
+            } catch (e: Exception) {
+                Log.w(TAG, "profile $profile recusado, tentando proximo", e)
             }
-            mc.configure(withProfile, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            return mc
-        } catch (e: Exception) {
-            Log.w(TAG, "Baseline falhou, usando configuracao padrao do encoder", e)
-            val mc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-            mc.configure(baseFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            return mc
         }
+        val mc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+        mc.configure(baseFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        return mc
     }
 
     fun requestSyncFrame() {
