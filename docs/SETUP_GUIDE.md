@@ -75,10 +75,19 @@ vision-engine/.venv/bin/python phone-camera/server.py
 
 # (c) vision engine consumindo o frame do celular (outro terminal)
 cd vision-engine
-.venv/bin/python tracker_pipeline.py --frame-shm swvr_frame_phone
+.venv/bin/python tracker_pipeline.py --frame-shm swvr_frame_phone \
+  --model-pose models/pose_landmarker_full.task --model-face models/face_landmarker.task \
+  --delegate gpu --face-delegate cpu --pose-fps 30 --hand-fps 15 --face-fps 15 \
+  --publish-overlay swvr_frame_overlay --show
 ```
 
+> GPU: o MediaPipe 1.4 aceita `--delegate gpu` no Linux via LiteRT WebGPU/Vulkan (RTX 5060).
+> Pose+maos rodam na GPU (1 worker de maos pros 2 lados) e o rosto na CPU; com os rate limits
+> acima o stack fica em ~15% de GPU e <1 core de CPU. Use `--delegate cpu` para forcar CPU.
+
 Alternativa sem celular (webcam ou vídeo): `tracker_pipeline.py --source 0` (ou URL RTSP).
+Teste offline sem celular/Switch: `python3 tools/synthetic_camera.py --image foto.png --shm swvr_frame_test --fps 60`
+e depois `tracker_pipeline.py --frame-shm swvr_frame_test ...`.
 Sem Switch físico: `python3 tools/fake_switch_sender.py --ip 127.0.0.1 --port 29750`.
 
 No Switch (teste manual): rode `switch/sensor-daemon.nro` pelo hbmenu; ou use o sysmodule
