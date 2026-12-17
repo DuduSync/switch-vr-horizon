@@ -18,6 +18,15 @@ Data: 16/12/2026. Relatórios completos das pesquisas em `/tmp/opencode/research
 - **yoyobuae/joyconvr** — https://github.com/yoyobuae/joyconvr — driver OpenVR Linux 3DoF antigo; alerta do cabo flex do botão SYNC do Joy-Con.
 - **PhoneVR / ALVR** — PhoneVR app Android roda com ALVR v20.8.0 (servidor Linux parcial) ou PVRServer legado (Windows-only, 1500 ms); latência ~150 ms via ALVR.
 
+## Fase 4 — HMD tablet Switch (pesquisa 16/12/2026, ver `/tmp/opencode/research_hmd_phase4.md`)
+
+- `VRto3D` V5.1.0: binário `vrto3d-linux64.tar.gz`; `./install.sh` registra driver e seta `forcedDriver: "vrto3d"`, `requireHmd: true`, `activateMultipleDrivers: true` em `~/.local/share/Steam/config/steamvr.vrsettings`; config em `~/.local/share/Steam/config/vrto3d/default_config.json`; `output_mode: "SbS"`; `render_width/height` por olho (640×720 p/ stream 1280×720 ou 960×1080 p/ 1080p); OSD Ctrl+Home; screenshot Ctrl+F12.
+- **Limitação**: VRto3D faz HMD virtual FIXO (sem lighthouse); aceita OpenTrack UDP 4242 (`use_open_track`) ou right-stick XInput; para nosso head tracking precisaremos alimentar OpenTrack (converter IMU do Switch → pacote OpenTrack UDP) OU custom driver.
+- GNOME Wayland: presenter cai para `xdg_toplevel` fullscreen (sem always-on-top garantido); `VRTO3D_PRESENTER=x11` força X11/XWayland se der problema; `gamescope` disponível para display 720p nested.
+- SteamVR: instalar com `steam steam://install/250820` (app gratuito, cliente Linux oficial; precisa Steam logado). Ainda não instalado.
+- Sunshine flatpak captura monitor via xdg-desktop-portal/PipeWire (token em `portal_token`), DP-1 1920×1080; VRto3D fullscreen cobre o monitor = stream SBS. Adicionar app no `apps.json` ou usar Desktop.
+- Artemis-Switch v1.5.5: NRO em `sdmc:/switch/Artemis-Switch/Artemis-Switch.nro` (title redirection/full RAM); perfis 720p60/1080p60, H.264/HEVC, Video scale Fit 16:9 sem letterbox; overlay Performance/Benchmark mede latência. Latência total esperada ~30–70 ms (medir).
+
 ## Modelos MediaPipe (Tasks API 1.4.0)
 
 - Pose full: https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task
