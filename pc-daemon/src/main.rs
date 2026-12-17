@@ -5,6 +5,7 @@
 mod filters;
 mod fusion;
 mod input;
+mod opentrack;
 mod osc_vmt;
 mod protocol;
 
@@ -16,6 +17,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use fusion::{Calibration, FusionEngine, VisionFrame};
+use opentrack::OpenTrackSender;
 use osc_vmt::{enable, VmtSender};
 use protocol::SwitchVrPacket;
 
@@ -41,6 +43,10 @@ fn main() {
     let vmt_addr = env_or("SWVR_VMT_ADDR", "127.0.0.1:39570");
     let dry_run = env_or("SWVR_DRY_RUN", "0") == "1";
     let stats_secs: u64 = env_or("SWVR_STATS_SECS", "2").parse().unwrap_or(2);
+    let opentrack_enabled = env_or("SWVR_OPENTRACK", "1") != "0";
+    let opentrack_addr = env_or("SWVR_OPENTRACK_ADDR", "127.0.0.1:4242");
+    let opentrack_pos = env_or("SWVR_OPENTRACK_POS", "1") != "0";
+    let opentrack_base_y: f32 = env_or("SWVR_OPENTRACK_BASE_Y", "1.6").parse().unwrap_or(1.6);
 
     let shared = Arc::new(Shared {
         latest_switch: Mutex::new(None),
@@ -131,11 +137,13 @@ fn main() {
     }
 
     println!(
-        "[pc-daemon] switch={switch_bind} vision={vision_bind} vmt={vmt_addr} dry_run={dry_run}"
+        "[pc-daemon] switch={switch_bind} vision={vision_bind} vmt={vmt_addr} dry_run={dry_run} opentrack={} ({opentrack_addr})",
+        if opentrack_enabled { "on" } else { "off" }
     );
 
     let mut fusion = FusionEngine::new(Calibration::default());
     let vmt = VmtSender::new(&vmt_addr, dry_run);
+    let opentrack = OpenTrackSender::new(&opentrack_addr, dry_run || !opentrack_enabled);
     let start = Instant::now();
     let mut last_seq: Option<u32> = None;
     let mut last_ts_us: Option<u64> = None;
@@ -199,6 +207,13 @@ fn main() {
                 input::send_controller_input(&vmt, 1, true, lb, ls);
                 input::send_controller_input(&vmt, 2, false, rb, rs);
             }
+            // HMD -> VRto3D via OpenTrack UDP (rotacao do IMU + posicao da visao se habilitado).
+            let mut delta = [0.0f32; 3];
+            if opentrack_pos {
+                let p = out.hmd.pos.0;
+                delta = [p[0], p[1] - opentrack_base_y, p[2]];
+            }
+            opentrack.send_hmd(out.hmd.quat, delta);
         }
         tick = tick.wrapping_add(1);
         last_stats = stat_line(
