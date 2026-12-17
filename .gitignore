@@ -28,3 +28,4 @@ switch-app/**/obj/
 .idea/
 .vscode/
 *.swp
+dist/

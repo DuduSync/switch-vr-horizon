@@ -63,6 +63,14 @@ python3 scripts/get_models.py
 python3 tracker_pipeline.py --source 0
 ```
 
+## Kit para o SD do Switch
+
+```bash
+scripts/prepare_sd_kit.sh   # gera dist/switch/ (ignorado pelo git) com Artemis-Switch, sensor-daemon(.nro/sysmodule) e swvr.conf
+```
+
+Ver `docs/architecture.md` e `docs/research-notes.md` para o passo-a-passo de SteamVR + VRto3D + Sunshine + Artemis-Switch.
+
 ## Licença
 
 MIT — uso livre com **crédito obrigatório ao autor** Eduardo Felix (DuduSync). Veja [`LICENSE`](LICENSE).
