@@ -8,10 +8,10 @@ Passo-a-passo para ligar a stack completa neste PC. O que já está pronto na m�
 - `~/.local/share/swvr/vrto3d/vrto3d-linux64/` — release V5.1.0 do VRto3D (extraída).
 - `dist/switch/` — kit para copiar no SD (Artemis-Switch v1.5.5, sensor-daemon.nro, sysmodule, swvr.conf).
 
-## 1. SteamVR (pendente de login Steam)
+## 1. SteamVR (instalado e testado em 16/12/2026)
 
-O SteamVR (app 250820) precisa do cliente Steam logado (AutoLogin do usuário não estava com token salvo
-na sessão de 16/12; `steamcmd +login anonymous` retorna "Invalid platform"). Depois de logar:
+SteamVR (app 250820) foi instalado em `~/.local/share/Steam/steamapps/common/SteamVR`
+pelo cliente Steam logado (`DuduSync`). Se precisar reinstalar:
 
 ```bash
 steam steam://install/250820
@@ -19,11 +19,24 @@ steam steam://install/250820
 ls ~/.local/share/Steam/steamapps/common/SteamVR/bin/vrpathreg.sh
 ```
 
+Teste real já feito: `steam -applaunch 250820` subiu `vrserver` com HMD `vrto3d.VRto3D-1234`,
+`vrto3d` renderizou (`vk_renderer: repack pipeline ready`) e o driver `vmt` registrou
+os devices `VMT_0..VMT_57` (VMT_1/VMT_2 ativados pelos inputs do daemon).
+
 ## 2. VMT Linux + VRto3D
 
+Já feito nesta máquina (16/12/2026):
+- VMT compilado e registrado (`vrpathreg.sh show` lista `vmt : ~/.local/share/swvr/vmt-linux/vmt`).
+- VRto3D instalado em `SteamVR/drivers/vrto3d` + `vrto3d_ctrl`; `steamvr.vrsettings` com
+  `forceDriver: "vrto3d"`, `requireHmd: true`, `activateMultipleDrivers: true`.
+- `~/.local/share/Steam/config/vrto3d/default_config.json` ajustado:
+  `output_mode "SbS"`, `render_width 960`, `render_height 1080`, `hmd_height 1.6`,
+  `use_open_track true`, `open_track_port 4242`, `async_enable false`.
+
+Se for reinstalar:
 ```bash
 cd ~/Projetos/SwitchVR-Horizon
-tools/linux/build_vmt_linux.sh   # compila de novo e registra via vrpathreg.sh em <SteamVR>
+tools/linux/build_vmt_linux.sh   # compila e registra via vrpathreg.sh em <SteamVR>
 cd ~/.local/share/swvr/vrto3d/vrto3d-linux64 && ./install.sh --steam "$HOME/.local/share/Steam"
 ```
 
