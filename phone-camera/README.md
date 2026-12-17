@@ -51,12 +51,17 @@ Endpoints: `GET /` (dashboard), `GET /qr.png`, `GET /cam?t=<token>` (app de câm
 4. O navegador avisa que o certificado não é confiável: toque em **Avançado → Continuar** (é o certificado local do PC).
 5. Toque em **Ligar envio** e permita o acesso à câmera. O app abre a câmera traseira (ideal 1920x1080), mostra o preview, envia JPEGs a ~18 fps (qualidade 0.75, canvas 1920x1080) e reconecta sozinho se a conexão cair. Se o buffer do WebSocket passar de 1 MB, o frame é pulado para não acumular latência.
 
-## App Android nativo (APK)
+## App Android nativo (APK) — H.264 por TCP 29770
 
 APK pronto (debug): `dist/SwitchVRCamera.apk` (gerado a partir de `phone-camera/android/`).
-O app nativo substitui o fluxo do navegador: mesma URL de pareamento (`https://ip:porta/cam?t=token`),
-mas envia JPEGs direto pelo WebSocket `wss://ip:porta/ws?t=token` (protocolo idêntico ao do `cam.html`).
-Código-fonte e instruções de build em `phone-camera/android/README.md`.
+O app nativo não envia mais JPEG/WebSocket: ele captura pela câmera traseira (Camera2), codifica em
+**H.264 por hardware** (MediaCodec AVC, Baseline, CBR, 1280x720@60 fps ~6 Mbps no S25) e envia
+pacotes AWB-like por **TCP em `<ip>:29770`** (handshake `AUTH` com `{"t":"<token>"}`, `VIDEO_CONFIG`
+com `codec/width/height/fps/bitrate/rotation/sensor_orientation`, e `VIDEO_FRAME` em Annex-B com
+SPS/PPS prefixado nos keyframes). Fila de envio capacidade 2 **drop-oldest**, reconexão automática
+e `tcpNoDelay`. Baseado no projeto MIT vorlie/Android-Webcam-Bridge; código e detalhes em
+`phone-camera/android/README.md`. O **PWA no navegador** (`cam.html`) continua no modo antigo
+JPEG/WebSocket (fallback).
 
 Instalar no celular (depuração USB ativa):
 
@@ -64,18 +69,19 @@ Instalar no celular (depuração USB ativa):
 adb install -r dist/SwitchVRCamera.apk
 ```
 
-Fluxo de pareamento:
+Fluxo de pareamento (mesma URL do QR, `https://ip:porta/cam?t=token`):
 
-1. Rode `server.py` no PC e deixe celular e PC na mesma rede Wi-Fi.
-2. Abra o app **SwitchVR Camera**, toque em **Escanear QR do PC** e aponte para o QR exibido no terminal, no dashboard ou em `pair.png`. (Alternativa: **Colar URL manualmente** com a URL do pareamento.)
-3. Conceda a permissão de câmera quando pedido. A tela principal mostra o host pareado (salvo em SharedPreferences), o preview da câmera traseira e o cartão de status.
-4. Toque em **Ligar envio**. O app converte os frames em JPEG (~1920x1080, qualidade 75) e envia via WebSocket; FPS, frames enviados e resolução aparecem na tela. Reconecta sozinho se a conexão cair.
+1. Rode `server.py` no PC (que também abre o receiver H.264 TCP na porta 29770) e deixe celular e PC na mesma rede Wi-Fi.
+2. Abra o app **SwitchVR Camera**, toque em **Escanear QR do PC** e aponte para o QR exibido no terminal, no dashboard ou em `pair.png`. (Alternativa: **Colar URL manualmente**.)
+3. Conceda a permissão de câmera. A tela principal mostra o preview da câmera traseira, o host pareado (SharedPreferences), o cartão de status (TCP conectado, FPS, bitrate, frames, quedas) e chips de FPS alvo **30/60/120** (padrão 60; 120 cai para 60 se o aparelho não suportar).
+4. Toque em **Iniciar streaming H264**. O app conecta TCP em `<ip>:29770`, envia AUTH+VIDEO_CONFIG e os frames H.264; **Parar** encerra socket/câmera/encoder.
 
 Notas e limitações:
 
-- O app aceita certificado self-signed e `ws://`/`wss://` (servidor é local na LAN); `usesCleartextTraffic` está ligado.
-- Mantém a tela ligada (`FLAG_KEEP_SCREEN_ON`); para enviar, o app precisa ficar em primeiro plano.
-- Ainda **não foi testado em celular físico** (nenhum device `adb` conectado no momento do build). Só foram validados compilação, testes unitários do parser de URL e o `aapt2 dump badging` do APK.
+- O app é local na LAN (`usesCleartextTraffic`); a URL do QR só fornece host e token (a porta da URL não é usada no stream H.264, que é sempre 29770).
+- A câmera traseira opera em paisagem (1280x720) e o app envia `rotation: 90` (retrato) para o PC girar a imagem; em paisagem `rotation: 0`.
+- Mantém a tela ligada (`FLAG_KEEP_SCREEN_ON`); para transmitir o app precisa ficar em primeiro plano.
+- No S25, 1280x720@60 fps estável (~5.5-6 Mbps); 120 fps não é exposto pelos ranges AE da sessão normal (exigiria constrained high-speed session).
 
 ## Consumir no tracker_pipeline
 

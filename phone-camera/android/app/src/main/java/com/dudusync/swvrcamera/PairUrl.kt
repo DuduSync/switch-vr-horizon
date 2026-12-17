@@ -1,11 +1,20 @@
 package com.dudusync.swvrcamera
 
 import java.net.URI
+import java.net.URLDecoder
 import java.net.URLEncoder
 
-data class PairTarget(val wsUrl: String, val displayHost: String)
+data class PairTarget(
+    /** Mantido por compatibilidade com o parser/testes antigos (WebSocket nao e' mais usado). */
+    val wsUrl: String,
+    val displayHost: String,
+    /** IP/hostname sem porta, usado no TCP H.264 (porta fixa 29770). */
+    val host: String,
+    /** Token do pareamento (URL-decoded). */
+    val token: String,
+)
 
-/** Converte a URL do QR (`https://ip:port/cam?t=token`) ou uma URL `ws(s)://.../ws?t=` em alvo WebSocket. */
+/** Converte a URL do QR (`https://ip:port/cam?t=token`) ou uma URL `ws(s)://.../ws?t=` em alvo de pareamento. */
 object PairUrl {
     private val tokenRegex = Regex("(?:^|&)t=([^&]+)")
 
@@ -31,9 +40,14 @@ object PairUrl {
         if (path != "/cam" && path != "/ws") return null
         val token = tokenRegex.find(uri.query ?: "")?.groupValues?.get(1)?.trim().orEmpty()
         if (token.isEmpty()) return null
+        val decodedToken = try {
+            URLDecoder.decode(token, "UTF-8")
+        } catch (e: Exception) {
+            token
+        }
         val host = if (rawHost.contains(":") && !rawHost.startsWith("[")) "[$rawHost]" else rawHost
         val hostPort = "$host:$port"
         val encodedToken = URLEncoder.encode(token, "UTF-8").replace("+", "%20")
-        return PairTarget("$scheme://$hostPort/ws?t=$encodedToken", hostPort)
+        return PairTarget("$scheme://$hostPort/ws?t=$encodedToken", hostPort, rawHost, decodedToken)
     }
 }

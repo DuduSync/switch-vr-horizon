@@ -102,6 +102,12 @@ def main() -> int:
                     help="abre janela de preview com o esqueleto MediaPipe desenhado sobre o video (tecla Q fecha)")
     ap.add_argument("--hand-confirm", type=int, default=2,
                     help="frames consecutivos p/ confirmar mao detectada (anti-falso-positivo; 1 desliga)")
+    ap.add_argument("--publish-overlay", default="",
+                    help="publica o frame anotado (esqueleto+ROIs) numa SharedFrame (ex.: swvr_frame_overlay) pro dashboard")
+    ap.add_argument("--pose-threads", type=int, default=4,
+                    help="threads XNNPACK do PoseLandmarker por worker (0 = default)")
+    ap.add_argument("--hand-threads", type=int, default=8,
+                    help="threads XNNPACK do HandLandmarker por worker (0 = default)")
     ap.add_argument("--seconds", type=float, default=0.0, help="tempo de execucao (0 = infinito)")
     ap.add_argument("--max-queue", type=int, default=4)
     args = ap.parse_args()
@@ -140,11 +146,19 @@ def main() -> int:
     slot_name = f"swvr_pose_{tag}"
     pose_slot = PoseSlot(name=slot_name, create=True)
     preview_sf = attached_frame
-    if args.show and preview_sf is None:
+    if (args.show or args.publish_overlay) and preview_sf is None:
         try:
             preview_sf = SharedFrame(name=frame_name, create=False)
         except FileNotFoundError:
             preview_sf = None
+    overlay_writer = None
+    if args.publish_overlay:
+        try:
+            overlay_writer = SharedFrame(name=args.publish_overlay, create=True, max_bytes=1280 * 1280 * 3)
+        except FileExistsError:
+            stale = SharedFrame(name=args.publish_overlay, create=False)
+            stale.close(unlink=True)
+            overlay_writer = SharedFrame(name=args.publish_overlay, create=True, max_bytes=1280 * 1280 * 3)
 
     pose_q = ctx.Queue(maxsize=args.max_queue)
     hand_queues = {"left": ctx.Queue(maxsize=args.max_queue),
@@ -155,7 +169,7 @@ def main() -> int:
     procs = []
     pose_proc = ctx.Process(
         target=pose_worker_process,
-        args=(frame_name, args.model_pose, pose_q, stats_pose, calib.hip_height),
+        args=(frame_name, args.model_pose, pose_q, stats_pose, calib.hip_height, args.pose_threads),
         daemon=True)
     procs.append(pose_proc)
     if not args.no_hands:
@@ -163,7 +177,7 @@ def main() -> int:
             p = ctx.Process(
                 target=hand_worker_process,
                 args=(frame_name, slot_name, args.model_hand, side, hand_queues[side],
-                      stats_hands[side]),
+                      stats_hands[side], args.hand_threads),
                 daemon=True)
             procs.append(p)
     for p in procs:
@@ -218,6 +232,7 @@ def main() -> int:
     attached_last_fid = 0
     attached_last_t = time.monotonic()
     attached_fps = 0.0
+    overlay_last_t = 0.0
 
     def current_cap_fps() -> float:
         nonlocal attached_last_fid, attached_last_t, attached_fps
@@ -226,12 +241,16 @@ def main() -> int:
         if attached_frame is not None:
             try:
                 _w, _h, fid, _ts = struct.unpack_from(HEADER_FMT, attached_frame.shm.buf, 0)
-                now_t = time.monotonic()
-                dt = now_t - attached_last_t
-                if dt >= 1.0:
-                    attached_fps = (fid - attached_last_fid) / dt
+                if fid >= attached_last_fid:
+                    now_t = time.monotonic()
+                    dt = now_t - attached_last_t
+                    if dt >= 1.0:
+                        attached_fps = max(0.0, (fid - attached_last_fid) / dt)
+                        attached_last_fid = fid
+                        attached_last_t = now_t
+                else:
                     attached_last_fid = fid
-                    attached_last_t = now_t
+                    attached_last_t = time.monotonic()
             except Exception:
                 pass
         return attached_fps
@@ -320,20 +339,27 @@ def main() -> int:
                             pass
                         last_send_t = t
 
-                        if args.show and preview_sf is not None:
+                        if (args.show or overlay_writer is not None) and preview_sf is not None:
                             got_vis = preview_sf.read()
                             if got_vis is not None:
                                 shown = draw_debug_frame(
                                     got_vis[0], payload,
                                     extra=f"pose {latest_pose.get('infer_ms', 0.0):.0f}ms "
                                           f"sent={frames_sent} cap={current_cap_fps():.1f}fps")
-                                try:
-                                    cv2.imshow(WINDOW_NAME, shown)
-                                    if (cv2.waitKey(1) & 0xFF) == ord("q"):
-                                        break
-                                except cv2.error as e:
-                                    print(f"[pipeline] preview desativado (sem display?): {e}", file=sys.stderr)
-                                    args.show = False
+                                if overlay_writer is not None and (t - overlay_last_t) >= 0.05:
+                                    try:
+                                        overlay_writer.write(shown, int(time.time_ns() // 1000))
+                                        overlay_last_t = t
+                                    except Exception:
+                                        pass
+                                if args.show:
+                                    try:
+                                        cv2.imshow(WINDOW_NAME, shown)
+                                        if (cv2.waitKey(1) & 0xFF) == ord("q"):
+                                            break
+                                    except cv2.error as e:
+                                        print(f"[pipeline] preview desativado (sem display?): {e}", file=sys.stderr)
+                                        args.show = False
 
             now = time.monotonic()
             if now - last_stats >= 2.0:
@@ -367,6 +393,8 @@ def main() -> int:
             attached_frame.close(unlink=False)
         elif preview_sf is not None:
             preview_sf.close(unlink=False)
+        if overlay_writer is not None:
+            overlay_writer.close(unlink=True)
         if args.show:
             try:
                 cv2.destroyAllWindows()

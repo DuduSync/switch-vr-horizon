@@ -105,14 +105,17 @@ def _put_latest(out_queue, msg: dict, stats=None):
 
 
 def _run_pose_worker(shared_name: str, model_path: str, out_queue, stats=None,
-                     hip_height: float = DEFAULT_HIP_HEIGHT):
+                     hip_height: float = DEFAULT_HIP_HEIGHT, cpu_num_threads: int | None = None):
     import mediapipe as mp
     from mediapipe.tasks import python as mp_python
     from mediapipe.tasks.python import vision
 
     shared = SharedFrame(name=shared_name, create=False)
+    base_opts = mp_python.BaseOptions(model_asset_path=model_path)
+    if cpu_num_threads:
+        base_opts = mp_python.BaseOptions(model_asset_path=model_path, cpu_num_threads=int(cpu_num_threads))
     options = vision.PoseLandmarkerOptions(
-        base_options=mp_python.BaseOptions(model_asset_path=model_path),
+        base_options=base_opts,
         running_mode=vision.RunningMode.VIDEO,
         num_poses=1,
     )
@@ -169,9 +172,10 @@ def _run_pose_worker(shared_name: str, model_path: str, out_queue, stats=None,
 
 
 def pose_worker_process(shared_name: str, model_path: str, out_queue, stats=None,
-                        hip_height: float = DEFAULT_HIP_HEIGHT):
+                        hip_height: float = DEFAULT_HIP_HEIGHT, cpu_num_threads: int | None = None):
     """Entrypoint multiprocessing do worker de pose."""
-    _run_pose_worker(shared_name, model_path, out_queue, stats=stats, hip_height=hip_height)
+    _run_pose_worker(shared_name, model_path, out_queue, stats=stats, hip_height=hip_height,
+                     cpu_num_threads=cpu_num_threads)
 
 
 def main() -> int:

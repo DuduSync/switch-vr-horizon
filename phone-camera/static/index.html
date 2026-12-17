@@ -13,7 +13,7 @@
     color: #e8edf7; display: flex; align-items: center; justify-content: center; padding: 24px;
   }
   .card {
-    width: min(920px, 100%); background: rgba(20, 28, 48, .78); border: 1px solid #2a3a5f;
+    width: min(1060px, 100%); background: rgba(20, 28, 48, .78); border: 1px solid #2a3a5f;
     border-radius: 20px; padding: 28px; box-shadow: 0 20px 60px rgba(0,0,0,.45);
     display: grid; grid-template-columns: 280px 1fr; gap: 28px; backdrop-filter: blur(8px);
   }
@@ -41,6 +41,21 @@
   .passo { display: flex; gap: 10px; margin: 8px 0; }
   .num { flex: none; width: 22px; height: 22px; border-radius: 50%; background: #1f3a6e; color: #b8d4ff;
     display: grid; place-items: center; font-size: .75rem; font-weight: 700; }
+  .preview-wrap {
+    grid-column: 1 / -1; background: #0a1020; border: 1px solid #2a3a5f; border-radius: 16px;
+    padding: 14px; display: flex; flex-direction: column; gap: 10px;
+  }
+  .preview-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+  .preview-title { font-weight: 700; font-size: 1rem; }
+  .pill {
+    font-size: .78rem; padding: 4px 10px; border-radius: 999px; background: #16233f;
+    border: 1px solid #2f4575; color: #a9c6ff; font-variant-numeric: tabular-nums;
+  }
+  .preview {
+    width: 100%; max-height: 62vh; object-fit: contain; background: #04060c; border-radius: 12px;
+    display: block; min-height: 220px;
+  }
+  .preview-note { font-size: .8rem; color: #7d92b8; }
 </style>
 </head>
 <body>
@@ -55,28 +70,42 @@
     <div id="badge" class="badge"><span class="dot"></span><span id="badge-txt">Aguardando celular…</span></div>
     <div class="stats">
       <div class="stat"><div class="k">URL de pareamento</div><div class="url-box" id="url" style="margin-top:6px">—</div></div>
-      <div class="stat"><div class="k">SharedMemory</div><div class="v" id="shm" style="font-size:.95rem;word-break:break-all">—</div></div>
+      <div class="stat"><div class="k">Modo</div><div class="v" id="mode" style="font-size:1rem">—</div></div>
       <div class="stat"><div class="k">Frames recebidos</div><div class="v" id="frames">0</div></div>
       <div class="stat"><div class="k">FPS</div><div class="v" id="fps">0.0</div></div>
       <div class="stat"><div class="k">Resolução</div><div class="v" id="res">—</div></div>
       <div class="stat"><div class="k">Último frame</div><div class="v" id="age">—</div></div>
     </div>
     <div class="hint">
-      <div class="passo"><span class="num">1</span><span>Escaneie o QR com a câmera do celular e abra o link.</span></div>
-      <div class="passo"><span class="num">2</span><span>No aviso de certificado, toque em <b>Avançado → Continuar</b> (certificado local).</span></div>
-      <div class="passo"><span class="num">3</span><span>Toque em <b>Ligar envio</b> e permita o acesso à câmera.</span></div>
+      <div class="passo"><span class="num">1</span><span>Escaneie o QR no app <b>SwitchVR Camera</b> (Android) e inicie o envio.</span></div>
+      <div class="passo"><span class="num">2</span><span>No navegador do celular: aceite o aviso de certificado em <b>Avançado → Continuar</b> e toque em <b>Ligar envio</b>.</span></div>
+      <div class="passo"><span class="num">3</span><span>Rode o <b>tracker_pipeline.py --publish-overlay swvr_frame_overlay</b> para ver o esqueleto do MediaPipe nesta prévia.</span></div>
     </div>
+  </div>
+  <div class="preview-wrap">
+    <div class="preview-head">
+      <span class="preview-title">Prévia ao vivo da câmera</span>
+      <span class="pill" id="preview-note">aguardando frames…</span>
+    </div>
+    <img id="preview" class="preview" src="/preview.mjpg" alt="Prévia ao vivo da câmera do celular">
+    <span class="preview-note">Com o tracker_pipeline rodando com <code>--publish-overlay</code>, esta prévia mostra o vídeo com o esqueleto e as mãos detectadas pelo MediaPipe.</span>
   </div>
 </div>
 <script>
 const $ = id => document.getElementById(id);
+function setupPreview() {
+  const img = $('preview');
+  img.src = '/preview.mjpg?' + Date.now();
+  img.onerror = () => setTimeout(setupPreview, 1500);
+}
+setupPreview();
 async function tick() {
   try {
     const r = await fetch('/api/status', {cache: 'no-store'});
     if (!r.ok) throw new Error('HTTP ' + r.status);
     const s = await r.json();
     $('url').textContent = s.url;
-    $('shm').textContent = s.shm;
+    $('mode').textContent = s.mode || '—';
     $('frames').textContent = s.frames;
     $('fps').textContent = Number(s.fps || 0).toFixed(1);
     $('res').textContent = s.width && s.height ? `${s.width}×${s.height}` : '—';
@@ -84,9 +113,10 @@ async function tick() {
     $('age').textContent = age == null ? '—' : (age < 1 ? `${Math.round(age * 1000)} ms` : `${age.toFixed(1)} s`);
     const on = s.connected && age != null && age < 2;
     $('badge').className = 'badge' + (on ? ' on' : '');
-    $('badge-txt').textContent = s.connected
-      ? (on ? `Celular conectado (${s.clients})` : 'Celular conectado, sem frames')
-      : 'Aguardando celular…';
+    $('badge-txt').textContent = on ? `Celular conectado (${s.mode || 'stream'})` : 'Aguardando celular…';
+    $('preview-note').textContent = on
+      ? `${s.mode || 'stream'} · ${Number(s.fps || 0).toFixed(1)} fps · ${s.width && s.height ? s.width + '×' + s.height : '—'}`
+      : 'aguardando frames…';
   } catch (e) {
     $('badge').className = 'badge';
     $('badge-txt').textContent = 'Sem comunicação com o servidor';

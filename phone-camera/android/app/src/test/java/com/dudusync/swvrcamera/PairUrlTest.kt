@@ -10,6 +10,8 @@ class PairUrlTest {
         val t = PairUrl.parse("https://192.168.0.10:8443/cam?t=abc_123")
         assertEquals("wss://192.168.0.10:8443/ws?t=abc_123", t?.wsUrl)
         assertEquals("192.168.0.10:8443", t?.displayHost)
+        assertEquals("192.168.0.10", t?.host)
+        assertEquals("abc_123", t?.token)
     }
 
     @Test

@@ -3,11 +3,15 @@ package com.dudusync.swvrcamera
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
+import android.graphics.Matrix
+import android.graphics.SurfaceTexture
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import android.util.Size
+import android.view.Surface
+import android.view.TextureView
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -15,7 +19,6 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
-import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
@@ -51,6 +54,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -92,6 +96,9 @@ private val OkGreen = Color(0xFF6FF0A8)
 private val BadRed = Color(0xFFFF8A9A)
 private val StopRed = Color(0xFFD93D55)
 
+private const val STREAM_WIDTH = 1280
+private const val STREAM_HEIGHT = 720
+
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -121,6 +128,7 @@ private val appColors = darkColorScheme(
 private fun CameraApp() {
     val context = LocalContext.current
     val prefs = remember { context.getSharedPreferences("swvr_camera", Context.MODE_PRIVATE) }
+    val mainHandler = remember { Handler(Looper.getMainLooper()) }
 
     var pairedUrl by remember { mutableStateOf(prefs.getString("paired_url", null)) }
     val target = remember(pairedUrl) { pairedUrl?.let { PairUrl.parse(it) } }
@@ -151,49 +159,123 @@ private fun CameraApp() {
         if (!hasPermission) permissionLauncher.launch(Manifest.permission.CAMERA)
     }
 
-    // status de envio
-    var sending by remember { mutableStateOf(false) }
+    // estado do streaming H.264
+    var streaming by remember { mutableStateOf(false) }
     var connected by remember { mutableStateOf(false) }
     var connStatus by remember { mutableStateOf<String?>(null) }
     var fps by remember { mutableFloatStateOf(0f) }
+    var bitrateKbps by remember { mutableIntStateOf(0) }
     var framesSent by remember { mutableLongStateOf(0L) }
-    var resolution by remember { mutableStateOf("—") }
-    var sender by remember { mutableStateOf<FrameSender?>(null) }
+    var dropped by remember { mutableLongStateOf(0L) }
+    var encoderInfo by remember { mutableStateOf("1280x720") }
+    var selectedFps by remember { mutableIntStateOf(60) }
+    var actualFps by remember { mutableIntStateOf(0) }
     var cameraError by remember { mutableStateOf<String?>(null) }
+    var previewRotation by remember { mutableIntStateOf(90) }
 
-    fun stopSending() {
-        sending = false
-        sender?.stop()
-        sender = null
+    val controllerRef = remember { mutableStateOf<H264CameraController?>(null) }
+    val streamerRef = remember { mutableStateOf<H264Streamer?>(null) }
+    val textureView = remember {
+        TextureView(context).apply { isOpaque = true }
+    }
+
+    fun applyPreviewTransform() {
+        val vw = textureView.width.toFloat()
+        val vh = textureView.height.toFloat()
+        if (vw <= 0f || vh <= 0f) return
+        val rot = previewRotation
+        val swapped = rot == 90 || rot == 270
+        val dispW = if (swapped) STREAM_HEIGHT.toFloat() else STREAM_WIDTH.toFloat()
+        val dispH = if (swapped) STREAM_WIDTH.toFloat() else STREAM_HEIGHT.toFloat()
+        val k = maxOf(vw / dispW, vh / dispH)
+        val cx = vw / 2f
+        val cy = vh / 2f
+        val m = Matrix()
+        m.setScale(k * STREAM_WIDTH / vw, k * STREAM_HEIGHT / vh, cx, cy)
+        m.postRotate(rot.toFloat(), cx, cy)
+        textureView.setTransform(m)
+    }
+
+    fun stopStreaming() {
+        streaming = false
+        val s = streamerRef.value
+        streamerRef.value = null
+        s?.stop()
+        val c = controllerRef.value
+        controllerRef.value = null
+        c?.stop()
         connected = false
+        fps = 0f
+        bitrateKbps = 0
         connStatus = null
-        fps = 0f
     }
 
-    fun startSending(t: PairTarget) {
-        val s = FrameSender(
-            wsUrl = t.wsUrl,
-            onConnected = { connected = it },
-            onStatus = { connStatus = it },
-        )
-        sender = s
-        sending = true
-        framesSent = 0L
-        fps = 0f
+    fun startStreaming(t: PairTarget) {
+        stopStreaming()
         cameraError = null
-        s.start()
+        connStatus = "Conectando…"
+        framesSent = 0L
+        dropped = 0L
+        fps = 0f
+        bitrateKbps = 0
+        encoderInfo = "1280x720@$selectedFps"
+
+        val streamer = H264Streamer(
+            host = t.host,
+            token = t.token,
+            configProvider = { controllerRef.value?.currentConfig() },
+            onConnected = { c -> mainHandler.post { connected = c } },
+            onStats = { st ->
+                mainHandler.post {
+                    fps = st.fps
+                    bitrateKbps = st.bitrateKbps
+                    framesSent = st.framesSent
+                    dropped = st.dropped
+                }
+            },
+            onError = { msg -> mainHandler.post { connStatus = msg } },
+            onNeedKeyframe = { controllerRef.value?.requestKeyframe() },
+        )
+        val controller = H264CameraController(
+            context = context,
+            width = STREAM_WIDTH,
+            height = STREAM_HEIGHT,
+            targetFps = selectedFps,
+            onEncodedFrame = { data, flags, tsUs -> streamer.enqueueFrame(data, flags, tsUs) },
+            onConfigured = { cfg ->
+                mainHandler.post {
+                    encoderInfo = "${cfg.width}x${cfg.height} · ${cfg.fps} fps"
+                    actualFps = cfg.fps
+                    previewRotation = cfg.rotation
+                    applyPreviewTransform()
+                }
+            },
+            onError = { msg ->
+                mainHandler.post {
+                    cameraError = msg
+                }
+            },
+        )
+        controllerRef.value = controller
+        streamerRef.value = streamer
+        streaming = true
+        streamer.start()
+        controller.start()
+        // depois do start() (que zera o previewSurface), anexa o SurfaceTexture do preview
+        textureView.surfaceTexture?.let { st ->
+            st.setDefaultBufferSize(STREAM_WIDTH, STREAM_HEIGHT)
+            controller.setPreviewSurface(Surface(st))
+        }
     }
 
-    val latestSender by rememberUpdatedState(sender)
+    val latestStop by rememberUpdatedState(::stopStreaming)
     DisposableEffect(Unit) {
-        onDispose { latestSender?.stop() }
+        onDispose { latestStop() }
     }
 
     fun pairWith(text: String): Boolean {
         val parsed = PairUrl.parse(text) ?: return false
-        stopSending()
-        resolution = "—"
-        framesSent = 0L
+        stopStreaming()
         prefs.edit().putString("paired_url", parsed.wsUrl).apply()
         pairedUrl = parsed.wsUrl
         scanning = false
@@ -204,7 +286,7 @@ private fun CameraApp() {
     fun requestCamera(pending: String) {
         if (hasPermission) {
             if (pending == "scan") {
-                stopSending()
+                stopStreaming()
                 scanning = true
             }
         } else {
@@ -228,7 +310,7 @@ private fun CameraApp() {
             fontWeight = FontWeight.Bold,
         )
         Text(
-            text = "Câmera do celular para o PC · pareamento por QR Code",
+            text = "Streaming H.264 do celular para o PC · pareamento por QR Code",
             color = TextMuted,
             fontSize = 13.sp,
         )
@@ -236,10 +318,14 @@ private fun CameraApp() {
 
         StatusCard(
             connected = connected,
-            sending = sending,
+            streaming = streaming,
             fps = fps,
+            bitrateKbps = bitrateKbps,
             frames = framesSent,
-            resolution = resolution,
+            dropped = dropped,
+            encoderInfo = encoderInfo,
+            actualFps = actualFps,
+            selectedFps = selectedFps,
             detail = connStatus,
         )
         Spacer(Modifier.height(12.dp))
@@ -265,7 +351,7 @@ private fun CameraApp() {
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     Column(Modifier.weight(1f)) {
-                        Text("PC pareado", color = TextMuted, fontSize = 12.sp)
+                        Text("PC pareado · H.264 TCP ${AwbProtocol.STREAM_PORT}", color = TextMuted, fontSize = 12.sp)
                         Text(
                             currentTarget.displayHost,
                             color = TextMain,
@@ -274,16 +360,13 @@ private fun CameraApp() {
                         )
                     }
                     TextButton(onClick = {
-                        stopSending()
+                        stopStreaming()
                         prefs.edit().remove("paired_url").apply()
                         pairedUrl = null
-                        resolution = "—"
-                        framesSent = 0L
                     }) { Text("Trocar") }
                 }
                 Spacer(Modifier.height(8.dp))
 
-                val err = cameraError
                 Box(
                     modifier = Modifier
                         .weight(1f)
@@ -292,17 +375,49 @@ private fun CameraApp() {
                         .border(1.dp, BorderColor, RoundedCornerShape(16.dp))
                         .background(Color.Black)
                 ) {
-                    CameraPreview(
+                    AndroidView(
                         modifier = Modifier.fillMaxSize(),
-                        sending = sending,
-                        sender = sender,
-                        onResolution = { if (it != resolution) resolution = it },
-                        onFrameSent = { count, rate ->
-                            framesSent = count
-                            fps = rate
-                        },
-                        onCameraError = { cameraError = it },
+                        factory = { textureView },
                     )
+                    // listener aplicado a cada composicao (barato) para capturar estado mais recente
+                    DisposableEffect(textureView) {
+                        textureView.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                            override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
+                                st.setDefaultBufferSize(STREAM_WIDTH, STREAM_HEIGHT)
+                                applyPreviewTransform()
+                                controllerRef.value?.let { c ->
+                                    c.setPreviewSurface(Surface(st))
+                                }
+                            }
+
+                            override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {
+                                applyPreviewTransform()
+                            }
+
+                            override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                                controllerRef.value?.setPreviewSurface(null)
+                                return true
+                            }
+
+                            override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
+                        }
+                        onDispose {
+                            textureView.surfaceTextureListener = null
+                        }
+                    }
+
+                    if (!streaming) {
+                        Text(
+                            text = "Preview da câmera traseira aparece ao iniciar o streaming H.264",
+                            color = TextMuted,
+                            fontSize = 12.sp,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier
+                                .align(Alignment.Center)
+                                .padding(16.dp),
+                        )
+                    }
+                    val err = cameraError
                     if (err != null) {
                         Text(
                             text = err,
@@ -318,11 +433,41 @@ private fun CameraApp() {
                 }
                 Spacer(Modifier.height(10.dp))
 
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text("FPS alvo:", color = TextMuted, fontSize = 12.sp)
+                    listOf(30, 60, 120).forEach { fpsOption ->
+                        val selected = selectedFps == fpsOption
+                        OutlinedButton(
+                            onClick = {
+                                if (selectedFps != fpsOption) {
+                                    selectedFps = fpsOption
+                                    if (streaming) startStreaming(currentTarget)
+                                    else actualFps = 0
+                                }
+                            },
+                            modifier = Modifier.height(36.dp),
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                containerColor = if (selected) Accent else Color.Transparent,
+                                contentColor = if (selected) Color.White else TextMain,
+                            ),
+                        ) {
+                            Text("$fpsOption", fontSize = 13.sp, fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal)
+                        }
+                    }
+                }
+
                 val msg = connStatus
                 if (msg != null) {
                     Text(
                         text = msg,
-                        color = if (msg.startsWith("Token")) BadRed else TextMuted,
+                        color = if (connected) OkGreen else TextMuted,
                         fontSize = 13.sp,
                         modifier = Modifier.padding(bottom = 6.dp),
                     )
@@ -330,19 +475,19 @@ private fun CameraApp() {
 
                 Button(
                     onClick = {
-                        if (sending) stopSending() else startSending(currentTarget)
+                        if (streaming) stopStreaming() else startStreaming(currentTarget)
                     },
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(58.dp),
                     shape = RoundedCornerShape(16.dp),
                     colors = ButtonDefaults.buttonColors(
-                        containerColor = if (sending) StopRed else Accent,
+                        containerColor = if (streaming) StopRed else Accent,
                         contentColor = Color.White,
                     ),
                 ) {
                     Text(
-                        text = if (sending) "Parar envio" else "Ligar envio",
+                        text = if (streaming) "Parar" else "Iniciar streaming H264",
                         fontSize = 17.sp,
                         fontWeight = FontWeight.Bold,
                     )
@@ -435,10 +580,14 @@ private fun CameraApp() {
 @Composable
 private fun StatusCard(
     connected: Boolean,
-    sending: Boolean,
+    streaming: Boolean,
     fps: Float,
+    bitrateKbps: Int,
     frames: Long,
-    resolution: String,
+    dropped: Long,
+    encoderInfo: String,
+    actualFps: Int,
+    selectedFps: Int,
     detail: String?,
 ) {
     Card(
@@ -463,29 +612,39 @@ private fun StatusCard(
                     )
                     Spacer(Modifier.size(8.dp))
                     Text(
-                        text = if (connected) "Conectado" else "Desconectado",
+                        text = if (connected) "TCP Conectado" else "TCP Desconectado",
                         color = if (connected) OkGreen else BadRed,
                         fontWeight = FontWeight.SemiBold,
                         fontSize = 14.sp,
                     )
                 }
                 Text(
-                    text = if (sending) "Enviando" else "Parado",
+                    text = if (streaming) "Enviando H.264" else "Parado",
                     color = TextMuted,
                     fontSize = 12.sp,
                 )
             }
             Spacer(Modifier.height(12.dp))
             Row(modifier = Modifier.fillMaxWidth()) {
-                Stat("Envio", String.format("%.1f fps", fps), Modifier.weight(1f))
+                Stat("FPS", String.format("%.1f", fps), Modifier.weight(1f))
+                Stat("Bitrate", "$bitrateKbps kbps", Modifier.weight(1.2f))
                 Stat("Frames", frames.toString(), Modifier.weight(1f))
-                Stat("Resolução", resolution, Modifier.weight(1f))
+                Stat("Quedas", dropped.toString(), Modifier.weight(1f))
             }
+            Spacer(Modifier.height(8.dp))
+            Text(
+                text = "Encoder: H.264 hardware · $encoderInfo · " +
+                    if (actualFps > 0 && actualFps == selectedFps) "alvo $selectedFps fps"
+                    else if (actualFps > 0) "alvo $selectedFps fps (aparelho limitou a $actualFps)"
+                    else "alvo $selectedFps fps",
+                color = TextMuted,
+                fontSize = 11.sp,
+            )
             if (detail != null) {
-                Spacer(Modifier.height(8.dp))
+                Spacer(Modifier.height(4.dp))
                 Text(
                     text = detail,
-                    color = if (detail.startsWith("Token")) BadRed else TextMuted,
+                    color = if (connected) OkGreen else TextMuted,
                     fontSize = 12.sp,
                 )
             }
@@ -498,7 +657,7 @@ private fun Stat(label: String, value: String, modifier: Modifier = Modifier) {
     Column(modifier = modifier, horizontalAlignment = Alignment.CenterHorizontally) {
         Text(label.uppercase(), color = TextMuted, fontSize = 10.sp, letterSpacing = 0.5.sp)
         Spacer(Modifier.height(2.dp))
-        Text(value, color = TextMain, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+        Text(value, color = TextMain, fontSize = 15.sp, fontWeight = FontWeight.Bold, maxLines = 1)
     }
 }
 
@@ -516,119 +675,6 @@ private fun InfoCard(text: String, bad: Boolean = false) {
     ) {
         Text(text, color = fg, fontSize = 13.sp, lineHeight = 18.sp)
     }
-}
-
-@Composable
-private fun CameraPreview(
-    modifier: Modifier,
-    sending: Boolean,
-    sender: FrameSender?,
-    onResolution: (String) -> Unit,
-    onFrameSent: (Long, Float) -> Unit,
-    onCameraError: (String) -> Unit,
-) {
-    val context = LocalContext.current
-    val lifecycleOwner = LocalLifecycleOwner.current
-    val mainHandler = remember { Handler(Looper.getMainLooper()) }
-    val previewView = remember {
-        PreviewView(context).apply {
-            scaleType = PreviewView.ScaleType.FIT_CENTER
-            implementationMode = PreviewView.ImplementationMode.COMPATIBLE
-        }
-    }
-    val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
-    val sendingState by rememberUpdatedState(sending)
-    val senderState by rememberUpdatedState(sender)
-    val onResolutionState by rememberUpdatedState(onResolution)
-    val onFrameSentState by rememberUpdatedState(onFrameSent)
-    val onErrorState by rememberUpdatedState(onCameraError)
-
-    DisposableEffect(Unit) {
-        onDispose { analysisExecutor.shutdown() }
-    }
-
-    AndroidView(
-        modifier = modifier,
-        factory = { previewView },
-    )
-
-    LaunchedEffect(lifecycleOwner) {
-        try {
-            val provider = context.cameraProvider()
-            val preview = Preview.Builder().build().also {
-                it.setSurfaceProvider(previewView.surfaceProvider)
-            }
-            val analysis = ImageAnalysis.Builder()
-                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                .setOutputImageRotationEnabled(true)
-                .setTargetResolution(Size(1920, 1080))
-                .build()
-
-            var lastResolution = ""
-            var windowStart = 0L
-            var windowFrames = 0L
-            var totalFrames = 0L
-
-            analysis.setAnalyzer(analysisExecutor) { image ->
-                try {
-                    val currentSender = senderState
-                    if (!sendingState || currentSender == null || !currentSender.canSend()) {
-                        return@setAnalyzer
-                    }
-                    val res = "${image.width}x${image.height}"
-                    if (res != lastResolution) {
-                        lastResolution = res
-                        mainHandler.post { onResolutionState(res) }
-                    }
-                    val jpeg = image.writeJpegOrNull()
-                    if (jpeg != null && currentSender.send(jpeg)) {
-                        val now = System.nanoTime()
-                        if (windowStart == 0L) {
-                            windowStart = now
-                            windowFrames = 0L
-                        }
-                        totalFrames++
-                        windowFrames++
-                        val elapsed = (now - windowStart) / 1_000_000_000.0
-                        if (elapsed >= 1.0) {
-                            val rate = (windowFrames / elapsed).toFloat()
-                            windowStart = now
-                            windowFrames = 0L
-                            val f = totalFrames
-                            mainHandler.post { onFrameSentState(f, rate) }
-                        }
-                    }
-                } catch (e: Exception) {
-                    Log.w("SwvrCamera", "falha ao processar frame", e)
-                } finally {
-                    image.close()
-                }
-            }
-
-            provider.unbindAll()
-            provider.bindToLifecycle(
-                lifecycleOwner,
-                CameraSelector.DEFAULT_BACK_CAMERA,
-                preview,
-                analysis,
-            )
-            try {
-                awaitCancellation()
-            } finally {
-                provider.unbindAll()
-            }
-        } catch (e: Exception) {
-            Log.e("SwvrCamera", "erro câmera", e)
-            mainHandler.post { onErrorState("Não foi possível abrir a câmera: ${e.message ?: e.javaClass.simpleName}") }
-        }
-    }
-}
-
-private fun ImageProxy.writeJpegOrNull(): ByteArray? = try {
-    toJpeg(75)
-} catch (e: Exception) {
-    Log.w("SwvrCamera", "falha ao gerar JPEG", e)
-    null
 }
 
 @Composable
@@ -747,7 +793,6 @@ private fun QrScannerScreen(
             hint = "Não foi possível abrir a câmera: ${e.message ?: e.javaClass.simpleName}"
         }
     }
-
 }
 
 private suspend fun Context.cameraProvider(): ProcessCameraProvider =

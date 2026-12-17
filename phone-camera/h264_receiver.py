@@ -52,14 +52,22 @@ def build_packet(msg_type: int, flags: int, ts_us: int, payload: bytes) -> bytes
 class H264StreamServer:
     """TCP server: cada conexão manda AUTH+VIDEO_CONFIG+H264; decode em thread."""
 
-    def __init__(self, token: str, shared, state, rotate_default: int = 90):
+    def __init__(self, token: str, shared, state, rotate_default: int = 90,
+                 decimate: int = 1, denoise_pair: bool = False):
         self.token = token
         self.shared = shared
         self.state = state
         self.rotate_default = rotate_default
+        self.decimate = max(1, int(decimate))
+        self.denoise_pair = bool(denoise_pair)
         self.server: asyncio.AbstractServer | None = None
         self.clients = 0
-        self._frames_q: queue.Queue = queue.Queue(maxsize=2)
+        # Fila maior quando vamos agrupar pares (120fps -> 60Hz com media de 2)
+        qsize = 4 if (self.decimate >= 2 and self.denoise_pair) else 2
+        self._frames_q: queue.Queue = queue.Queue(maxsize=qsize)
+        self._in_count = 0
+        self._pending: np.ndarray | None = None
+        self.out_fps_config = 0
         self._stop = threading.Event()
         self._decode_thread: threading.Thread | None = None
         self._last_frame_meta = {"width": 0, "height": 0, "fps": 0}
@@ -132,6 +140,25 @@ class H264StreamServer:
                 continue
             bgr = self._rotate(np.ascontiguousarray(bgr))
             bgr = self._fit(bgr)
+            # "dividir por 2" + anti-ruido: agrupa N frames e tira a media (ou descarta)
+            if self.decimate >= 2:
+                self._in_count += 1
+                if self._pending is None:
+                    self._pending = bgr.astype(np.float32)
+                    if self.denoise_pair and self.decimate == 2:
+                        continue  # espera o par
+                else:
+                    if self.denoise_pair:
+                        acc = self._pending + bgr.astype(np.float32)
+                        self._pending = None
+                        bgr = (acc * 0.5).astype(np.uint8)
+                    else:
+                        self._pending = None
+                    # conta apenas o frame de saida
+                if not self.denoise_pair:
+                    # sem media: simplesmente processa 1 a cada N
+                    if (self._in_count % self.decimate) != 0:
+                        continue
             data_ts = int(ts_us) if ts_us else (time.time_ns() // 1000)
             self.shared.write(bgr, data_ts)
             self.decoded += 1

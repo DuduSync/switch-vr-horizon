@@ -327,6 +327,63 @@ def make_app(args, token: str, ip: str, shared: SharedFrame, state: State) -> we
     async def handle_status(request: web.Request) -> web.Response:
         return web.json_response(state.status())
 
+    def _latest_preview_bgr():
+        try:
+            ov = SharedFrame(name="swvr_frame_overlay", create=False)
+        except FileNotFoundError:
+            ov = None
+        try:
+            if ov is not None:
+                got = ov.read()
+                if got is not None:
+                    return got[0]
+            return None
+        finally:
+            if ov is not None:
+                ov.close(unlink=False)
+
+    async def handle_preview_jpg(request: web.Request) -> web.Response:
+        frame = _latest_preview_bgr()
+        if frame is None:
+            got = shared.read()
+            if got is None:
+                return web.Response(status=503, text="sem frame ainda")
+            frame = got[0]
+        ok, enc = await asyncio.get_running_loop().run_in_executor(
+            None, lambda: cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 65])
+        )
+        if not ok:
+            return web.Response(status=500, text="falha ao codificar")
+        return web.Response(body=enc.tobytes(), content_type="image/jpeg",
+                            headers={"Cache-Control": "no-store"})
+
+    async def handle_preview_mjpg(request: web.Request) -> web.StreamResponse:
+        resp = web.StreamResponse(status=200, headers={
+            "Content-Type": "multipart/x-mixed-replace; boundary=frame",
+            "Cache-Control": "no-store",
+        })
+        await resp.prepare(request)
+        try:
+            while True:
+                frame = _latest_preview_bgr()
+                if frame is None:
+                    got = shared.read()
+                    if got is not None:
+                        frame = got[0]
+                if frame is not None:
+                    ok, enc = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 65])
+                    if ok:
+                        data = enc.tobytes()
+                        try:
+                            await resp.write(b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
+                                             + str(len(data)).encode() + b"\r\n\r\n" + data + b"\r\n")
+                        except (ConnectionError, asyncio.CancelledError):
+                            break
+                await asyncio.sleep(1.0 / 15.0)
+        except (ConnectionError, asyncio.CancelledError):
+            pass
+        return resp
+
     async def handle_ws(request: web.Request) -> web.StreamResponse:
         if request.query.get("t") != token:
             return web.Response(status=403, text="token invalido")
@@ -370,6 +427,8 @@ def make_app(args, token: str, ip: str, shared: SharedFrame, state: State) -> we
     app.router.add_get("/qr.png", handle_qr)
     app.router.add_get("/cam", handle_cam)
     app.router.add_get("/api/status", handle_status)
+    app.router.add_get("/preview.jpg", handle_preview_jpg)
+    app.router.add_get("/preview.mjpg", handle_preview_mjpg)
     app.router.add_get("/ws", handle_ws)
     app.on_cleanup.append(on_cleanup)
     return app
@@ -400,6 +459,10 @@ def main() -> None:
     ap.add_argument("--viewer-port", type=int, default=29741, help="UDP de copia pro visualizador 3D (0 desliga)")
     ap.add_argument("--h264-port", type=int, default=29770, help="TCP do stream H.264 do app Android (0 desliga)")
     ap.add_argument("--h264-rotation", type=int, default=90, help="rotacao default do H264 em graus (0/90/180/270)")
+    ap.add_argument("--h264-decimate", type=int, default=1,
+                    help="divide o stream por N (ex.: 2 em 120fps -> 60Hz)")
+    ap.add_argument("--h264-denoise-pair", action="store_true",
+                    help="com decimate=2: media de 2 frames (anti-ruido) em vez de descartar 1")
     ap.add_argument("--body-height", type=float, default=1.75)
     ap.add_argument("--hand-confirm", type=int, default=2, help="frames consecutivos p/ confirmar mao (anti-falso-positivo)")
     args = ap.parse_args()
@@ -420,7 +483,8 @@ def main() -> None:
         print_qr_terminal(url)
 
     forwarder = LandmarkForwarder(token, state, args)
-    h264_server = H264StreamServer(token, shared, state, rotate_default=args.h264_rotation) if args.h264_port else None
+    h264_server = H264StreamServer(token, shared, state, rotate_default=args.h264_rotation,
+                                   decimate=args.h264_decimate, denoise_pair=args.h264_denoise_pair) if args.h264_port else None
 
     async def run_all() -> None:
         loop = asyncio.get_running_loop()

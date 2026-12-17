@@ -143,15 +143,18 @@ def _not_detected(side: str, fid: int, ts_us: int, roi, infer_ms: float = 0.0) -
 
 
 def _run_hand_worker(shared_name: str, pose_slot_name: str, model_path: str,
-                     side: str, out_queue, stats=None):
+                     side: str, out_queue, stats=None, cpu_num_threads: int | None = None):
     import mediapipe as mp
     from mediapipe.tasks import python as mp_python
     from mediapipe.tasks.python import vision
 
     shared = SharedFrame(name=shared_name, create=False)
     slot = PoseSlot(name=pose_slot_name, create=False)
+    base_opts = mp_python.BaseOptions(model_asset_path=model_path)
+    if cpu_num_threads:
+        base_opts = mp_python.BaseOptions(model_asset_path=model_path, cpu_num_threads=int(cpu_num_threads))
     options = vision.HandLandmarkerOptions(
-        base_options=mp_python.BaseOptions(model_asset_path=model_path),
+        base_options=base_opts,
         running_mode=vision.RunningMode.IMAGE,
         num_hands=1,
     )
@@ -232,9 +235,10 @@ def _run_hand_worker(shared_name: str, pose_slot_name: str, model_path: str,
 
 
 def hand_worker_process(shared_name: str, pose_slot_name: str, model_path: str,
-                        side: str, out_queue, stats=None):
+                        side: str, out_queue, stats=None, cpu_num_threads: int | None = None):
     """Entrypoint multiprocessing do worker de mao (side = 'left'/'right')."""
-    _run_hand_worker(shared_name, pose_slot_name, model_path, side, out_queue, stats=stats)
+    _run_hand_worker(shared_name, pose_slot_name, model_path, side, out_queue, stats=stats,
+                     cpu_num_threads=cpu_num_threads)
 
 
 def main() -> int:

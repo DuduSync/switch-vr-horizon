@@ -40,7 +40,12 @@ class SharedFrame:
             self.shm.buf[:HEADER_SIZE] = bytes(HEADER_SIZE)
             self.capacity = max_bytes
         else:
-            self.shm = shared_memory.SharedMemory(name=name)
+            # track=False: quem anexou nao e dono; nao deixa o resource_tracker
+            # desvincular a SharedMemory quando este processo sair.
+            try:
+                self.shm = shared_memory.SharedMemory(name=name, track=False)
+            except TypeError:
+                self.shm = shared_memory.SharedMemory(name=name)
             self.capacity = len(self.shm.buf) - HEADER_SIZE
         self.name = self.shm.name
         self._writer_fid = 0
@@ -95,7 +100,10 @@ class PoseSlot:
             self.shm = shared_memory.SharedMemory(name=name, create=True, size=POSE_HEADER_SIZE + POSE_MAX_BYTES)
             self.shm.buf[:POSE_HEADER_SIZE] = bytes(POSE_HEADER_SIZE)
         else:
-            self.shm = shared_memory.SharedMemory(name=name)
+            try:
+                self.shm = shared_memory.SharedMemory(name=name, track=False)
+            except TypeError:
+                self.shm = shared_memory.SharedMemory(name=name)
         self.name = self.shm.name
 
     def write(self, message: dict):

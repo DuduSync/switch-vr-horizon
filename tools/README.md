@@ -38,7 +38,7 @@ Debug 3D do esqueleto + mãos antes do SteamVR. Escuta o JSON de visão em UDP `
 vision-engine/.venv/bin/python tools/visualize_3d_pose.py --demo --frames 5 --headless --save /tmp/opencode/viz_test.png
 
 # escutando o vision-engine de verdade (janela interativa: A/D giram, Q sai)
-vision-engine/.venv/bin/python tools/visualize_3d_pose.py --port 29740
+vision-engine/.venv/bin/python tools/visualize_3d_pose.py --port 29741
 
 # escutar 60 frames headless
 vision-engine/.venv/bin/python tools/visualize_3d_pose.py --frames 60 --headless --save /tmp/opencode/viz.png
